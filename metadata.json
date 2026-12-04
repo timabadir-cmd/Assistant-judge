@@ -1,0 +1,6 @@
+{
+  "name": "የኑህ ረዳት ዳኛ",
+  "description": "Judge Nuh's AI-powered Amharic judicial assistant for Harari Regional Supreme/High Court decision drafting, multimodal claim/defense analysis, style learning archives, and tamper-proof PDF export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

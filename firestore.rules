@@ -1,0 +1,124 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidJudicialCase(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.caseNumber is string && data.caseNumber.size() >= 1 && data.caseNumber.size() <= 80 &&
+             data.ethiopianDate is string && data.ethiopianDate.size() <= 80 &&
+             data.caseType in ['APPEAL_JUDGMENT', 'DIRECT_JUDGMENT', 'DECREE'] &&
+             data.judges is string && data.judges.size() >= 1 && data.judges.size() <= 300 &&
+             (!('plaintiffSummary' in data) || (data.plaintiffSummary is string && data.plaintiffSummary.size() <= 30000)) &&
+             (!('defendantSummary' in data) || (data.defendantSummary is string && data.defendantSummary.size() <= 30000)) &&
+             data.draftContent is string && data.draftContent.size() >= 1 && data.draftContent.size() <= 120000 &&
+             data.qualityGrade in ['UNGRADED', 'BAD', 'GOOD', 'EXCELLENT'] &&
+             data.sourceKind in ['AI_DRAFTED', 'IMPORTED_STYLE_REF'] &&
+             (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200)) &&
+             data.keywords is list && data.keywords.size() <= 20 &&
+             (data.keywords.size() == 0 || data.keywords[0] is string) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidRefinementMessage(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.role in ['USER', 'MODEL'] &&
+             data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 30000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidCompanionMessage(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.role in ['USER', 'MODEL'] &&
+             data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 30000 &&
+             (!('referencedCaseId' in data) || (data.referencedCaseId is string && data.referencedCaseId.size() <= 128)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/cases/{caseId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(caseId);
+      allow create: if isOwner(userId) &&
+                       isValidId(caseId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'caseNumber', 'ethiopianDate', 'caseType',
+                         'judges', 'draftContent', 'qualityGrade', 'sourceKind',
+                         'keywords', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'caseNumber', 'ethiopianDate', 'caseType',
+                         'judges', 'plaintiffSummary', 'defendantSummary',
+                         'draftContent', 'qualityGrade', 'sourceKind',
+                         'fileName', 'keywords', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidJudicialCase(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(caseId) &&
+                       isValidJudicialCase(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().sourceKind == existing().sourceKind &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'caseNumber', 'ethiopianDate', 'caseType', 'judges',
+                         'plaintiffSummary', 'defendantSummary', 'draftContent',
+                         'qualityGrade', 'fileName', 'keywords', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(caseId);
+
+      match /refinements/{messageId} {
+        allow list: if isOwner(userId) && isValidId(caseId);
+        allow get: if isOwner(userId) && isValidId(caseId) && isValidId(messageId);
+        allow create: if isOwner(userId) &&
+                         isValidId(caseId) &&
+                         isValidId(messageId) &&
+                         exists(/databases/$(database)/documents/users/$(userId)/cases/$(caseId)) &&
+                         incoming().keys().hasAll(['userId', 'role', 'messageText', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'role', 'messageText', 'createdAt']) &&
+                         isValidRefinementMessage(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(caseId) && isValidId(messageId);
+      }
+    }
+
+    match /users/{userId}/companionChats/{messageId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(messageId);
+      allow create: if isOwner(userId) &&
+                       isValidId(messageId) &&
+                       incoming().keys().hasAll(['userId', 'role', 'messageText', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'role', 'messageText', 'referencedCaseId', 'createdAt']) &&
+                       isValidCompanionMessage(incoming(), userId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(messageId);
+    }
+  }
+}

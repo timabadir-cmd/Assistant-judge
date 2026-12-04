@@ -1,0 +1,810 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import android.util.Base64
+import android.util.Log
+import com.example.model.CaseType
+import com.example.model.ChatMessageItem
+import com.example.model.ChatRole
+import com.example.model.GeminiModelOption
+import com.example.model.JudicialCase
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.content
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+
+private const val TAG = "GeminiJudicialService"
+private const val CALL_TIMEOUT_MS = 90_000L
+private const val MAX_RETRY_ATTEMPTS = 2
+
+private class RestApiException(val httpCode: Int, message: String) : Exception(message)
+
+class GeminiJudicialService {
+
+    @Volatile
+    private var cachedDiscoveredKey: String = ""
+
+    @Volatile
+    private var cachedDiscoveredModels: List<String> = emptyList()
+
+    private val firebaseFlashModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel("gemini-3.8-flash")
+    }
+
+    private val firebaseFlashLiteModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel("gemini-3.5-flash-lite")
+    }
+
+    private val firebaseProModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel("gemini-4-argon")
+    }
+
+    private fun firebaseChainFor(option: GeminiModelOption): List<GenerativeModel> =
+        when (option) {
+            GeminiModelOption.FLASH_3_8 -> listOf(firebaseFlashModel, firebaseFlashLiteModel)
+            GeminiModelOption.PRO_4_ARGON -> listOf(firebaseProModel, firebaseFlashModel, firebaseFlashLiteModel)
+        }
+
+    private fun restModelChainFor(option: GeminiModelOption): List<String> =
+        when (option) {
+            GeminiModelOption.FLASH_3_8 -> listOf(
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            )
+            GeminiModelOption.PRO_4_ARGON -> listOf(
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            )
+        }
+
+    suspend fun testConnection(option: GeminiModelOption, userApiKey: String): Result<Long> {
+        val start = System.currentTimeMillis()
+        val trimmedKey = userApiKey.trim()
+        return try {
+            if (trimmedKey.isNotEmpty()) {
+                executeRestUnaryWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = listOf(RestPart.Text("Reply with OK only."))
+                )
+            } else {
+                executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
+                    withTimeout(30_000L) {
+                        model.generateContent("Reply with OK only.")
+                    }
+                }
+            }
+            Result.success(System.currentTimeMillis() - start)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Connection test failed", e)
+            Result.failure(Exception(toAmharicError(e, hasUserKey = trimmedKey.isNotEmpty())))
+        }
+    }
+
+    suspend fun extractTextFromPdfBitmaps(
+        option: GeminiModelOption,
+        userApiKey: String,
+        pageBitmaps: List<Bitmap>,
+        fileName: String
+    ): Result<String> {
+        val trimmedKey = userApiKey.trim()
+        val instruction =
+            "ከዚህ '$fileName' የPDF ሰነድ ገጾች ላይ ያለውን የአማርኛ እና የእንግሊዝኛ ጽሑፍ ቃል በቃል ያለምንም ማሻሻያ አውጣ።\n" +
+                "1. ቅደም ተከተሉን ጠብቅ።\n" +
+                "2. ተጨማሪ አስተያየት አትጨምር፤ የሰነዱን ጽሑፍ ብቻ መልስ።"
+        return try {
+            val text = if (trimmedKey.isNotEmpty()) {
+                val parts = mutableListOf<RestPart>(RestPart.Text(instruction))
+                pageBitmaps.take(8).forEach { parts.add(RestPart.Image(it)) }
+                executeRestUnaryWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = parts
+                )
+            } else {
+                val response = executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
+                    withTimeout(CALL_TIMEOUT_MS) {
+                        model.generateContent(
+                            content {
+                                text(instruction)
+                                pageBitmaps.take(8).forEach { bmp -> image(bmp) }
+                            }
+                        )
+                    }
+                }
+                response.text?.trim().orEmpty()
+            }
+            if (text.isNotBlank()) Result.success(text)
+            else Result.failure(IllegalStateException("ከPDF ገጾች ጽሑፍ ማውጣት አልተቻለም።"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "PDF OCR failed", e)
+            Result.failure(Exception(toAmharicError(e, hasUserKey = trimmedKey.isNotEmpty())))
+        }
+    }
+
+    fun generateDraftStream(
+        option: GeminiModelOption,
+        userApiKey: String,
+        caseNumber: String,
+        ethiopianDate: String,
+        caseType: CaseType,
+        judges: String,
+        plaintiffNotes: String,
+        defendantNotes: String,
+        plaintiffBitmaps: List<Bitmap>,
+        defendantBitmaps: List<Bitmap>,
+        semanticContext: SemanticStyleContext
+    ): Flow<String> = flow {
+        val trimmedKey = userApiKey.trim()
+        val systemPrompt = JudicialTemplates.buildSystemInstruction(caseType)
+        val userPrompt = buildString {
+            append("የመዝገብ ዝርዝር መረጃ፦\n")
+            append("• የመዝገብ ቁጥር፦ $caseNumber\n")
+            append("• ቀን፦ $ethiopianDate\n")
+            append("• የመዝገቡ ዓይነት፦ ${caseType.amharicLabel}\n")
+            append("• ዳኛ / ዳኞች፦ $judges\n\n")
+
+            if (plaintiffNotes.isNotBlank()) {
+                append("የከሳሽ / ይግባኝ ባይ ተጨማሪ ማስታወሻ፦\n$plaintiffNotes\n\n")
+            }
+            if (defendantNotes.isNotBlank()) {
+                append("የተከሳሽ / መልስ ሰጪ ተጨማሪ ማስታወሻ፦\n$defendantNotes\n\n")
+            }
+
+            append(semanticContext.promptInjectionText)
+            append("\n")
+            append("ተልዕኮ፦ ከዚህ በታች የተያያዙትን የከሳሽ/ይግባኝ ባይ ፎቶዎች (${plaintiffBitmaps.size}) እና የተከሳሽ/መልስ ሰጪ ፎቶዎች (${defendantBitmaps.size}) በጥንቃቄ አንብበህ፣ ጭብጦችን ይዘህ፣ የተሟላ የ'${caseType.amharicLabel}' ረቂቅ አዘጋጅ።")
+        }
+
+        val accumulated = StringBuilder()
+        if (trimmedKey.isNotEmpty()) {
+            val parts = mutableListOf<RestPart>(
+                RestPart.Text(systemPrompt),
+                RestPart.Text(userPrompt)
+            )
+            if (plaintiffBitmaps.isNotEmpty()) {
+                parts.add(RestPart.Text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ==="))
+                plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
+            }
+            if (defendantBitmaps.isNotEmpty()) {
+                parts.add(RestPart.Text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ==="))
+                defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
+            }
+            streamRestWithFallback(
+                apiKey = trimmedKey,
+                modelChain = restModelChainFor(option),
+                preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                promptParts = parts
+            ) { chunk ->
+                accumulated.append(chunk)
+                emit(accumulated.toString())
+            }
+        } else {
+            val inputContent = content {
+                text(systemPrompt)
+                text(userPrompt)
+                if (plaintiffBitmaps.isNotEmpty()) {
+                    text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ===")
+                    plaintiffBitmaps.forEach { image(it) }
+                }
+                if (defendantBitmaps.isNotEmpty()) {
+                    text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ===")
+                    defendantBitmaps.forEach { image(it) }
+                }
+            }
+            streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
+                withTimeout(CALL_TIMEOUT_MS) {
+                    model.generateContentStream(inputContent).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            accumulated.append(piece)
+                            emit(accumulated.toString())
+                        }
+                    }
+                }
+            }
+        }
+
+        if (accumulated.isBlank()) {
+            throw IllegalStateException("ሞዴሉ ባዶ ረቂቅ መልሷል። እባክዎ ፎቶዎቹን ወይም መረጃውን ያረጋግጡ።")
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun refineDraftStream(
+        option: GeminiModelOption,
+        userApiKey: String,
+        caseType: CaseType,
+        currentDraft: String,
+        instruction: String,
+        styleContext: SemanticStyleContext
+    ): Flow<String> = flow {
+        val trimmedKey = userApiKey.trim()
+        val systemPrompt = JudicialTemplates.buildSystemInstruction(caseType)
+        val prompt = """
+            $systemPrompt
+
+            ${styleContext.promptInjectionText}
+
+            === አሁን ያለው የፍርድ/ብይን ረቂቅ ===
+            $currentDraft
+
+            === የዳኛው የማሻሻያ ትዕዛዝ (Refinement Instruction) ===
+            $instruction
+
+            መመሪያ፦ የዳኛ ኑህን የአጻጻፍ ስልትና መዋቅር ሳታበላሽ፣ ከላይ በቀረበው የማሻሻያ ትዕዛዝ መሰረት ሙሉውን የተሻሻለ ረቂቅ ከራስጌ እስከ ፊርማ ድረስ እንደገና ጽፈህ ስጥ።
+        """.trimIndent()
+
+        val accumulated = StringBuilder()
+        if (trimmedKey.isNotEmpty()) {
+            streamRestWithFallback(
+                apiKey = trimmedKey,
+                modelChain = restModelChainFor(option),
+                preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                promptParts = listOf(RestPart.Text(prompt))
+            ) { chunk ->
+                accumulated.append(chunk)
+                emit(accumulated.toString())
+            }
+        } else {
+            streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
+                withTimeout(CALL_TIMEOUT_MS) {
+                    model.generateContentStream(prompt).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            accumulated.append(piece)
+                            emit(accumulated.toString())
+                        }
+                    }
+                }
+            }
+        }
+
+        if (accumulated.isBlank()) {
+            throw IllegalStateException("ማሻሻያውን ማዘጋጀት አልተቻለም።")
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun companionChatStream(
+        option: GeminiModelOption,
+        userApiKey: String,
+        userMessage: String,
+        recentHistory: List<ChatMessageItem>,
+        archivedCases: List<JudicialCase>,
+        activeCase: JudicialCase?
+    ): Flow<String> = flow {
+        val trimmedKey = userApiKey.trim()
+        val archiveDigest = StyleLearningEngine.buildCompanionArchiveDigest(archivedCases)
+        val activeCaseContext = activeCase?.let {
+            """
+            በአሁኑ ጊዜ የተከፈተ መዝገብ፦
+            • የመ/ቁ ${it.caseNumber} (${it.ethiopianDate}) - ${it.caseType.amharicLabel}
+            • ዳኞች፦ ${it.judges}
+            • ረቂቅ ይዘት (ቅንጫቢ)፦ ${it.draftContent.take(2500)}
+            """.trimIndent()
+        } ?: "በአሁኑ ጊዜ የተከፈተ መዝገብ የለም።"
+
+        val historyText = recentHistory.takeLast(8).joinToString("\n") { msg ->
+            val speaker = if (msg.role == ChatRole.USER) "ዳኛ ኑህ" else "ወዳጅህ Gemini"
+            "$speaker: ${msg.messageText}"
+        }
+
+        val fullPrompt = """
+            ${JudicialTemplates.COMPANION_SYSTEM_INSTRUCTION}
+
+            $archiveDigest
+
+            $activeCaseContext
+
+            === የቅርብ ጊዜ የውይይት ታሪክ ===
+            $historyText
+
+            === የአሁኑ የዳኛ ኑህ ጥያቄ/ሐሳብ ===
+            $userMessage
+        """.trimIndent()
+
+        val accumulated = StringBuilder()
+        if (trimmedKey.isNotEmpty()) {
+            streamRestWithFallback(
+                apiKey = trimmedKey,
+                modelChain = restModelChainFor(option),
+                preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                promptParts = listOf(RestPart.Text(fullPrompt))
+            ) { chunk ->
+                accumulated.append(chunk)
+                emit(accumulated.toString())
+            }
+        } else {
+            streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
+                withTimeout(CALL_TIMEOUT_MS) {
+                    model.generateContentStream(fullPrompt).collect { chunk ->
+                        val piece = chunk.text.orEmpty()
+                        if (piece.isNotEmpty()) {
+                            accumulated.append(piece)
+                            emit(accumulated.toString())
+                        }
+                    }
+                }
+            }
+        }
+
+        if (accumulated.isBlank()) {
+            throw IllegalStateException("ከGemini ምላሽ ማግኘት አልተቻለም።")
+        }
+    }.flowOn(Dispatchers.IO)
+
+    // --- Direct Gemini Developer REST API (when user pastes personal API Key) ---
+
+    private sealed class RestPart {
+        data class Text(val value: String) : RestPart()
+        data class Image(val bitmap: Bitmap) : RestPart()
+    }
+
+    private fun buildRestRequestJson(parts: List<RestPart>): String {
+        val partsArray = JSONArray()
+        for (part in parts) {
+            when (part) {
+                is RestPart.Text -> {
+                    partsArray.put(JSONObject().apply { put("text", part.value) })
+                }
+                is RestPart.Image -> {
+                    val baos = ByteArrayOutputStream()
+                    part.bitmap.compress(Bitmap.CompressFormat.JPEG, 80, baos)
+                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                    partsArray.put(
+                        JSONObject().apply {
+                            put(
+                                "inline_data",
+                                JSONObject().apply {
+                                    put("mime_type", "image/jpeg")
+                                    put("data", b64)
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+        }
+        return JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().apply {
+                    put(JSONObject().apply { put("parts", partsArray) })
+                }
+            )
+        }.toString()
+    }
+
+    private suspend fun executeRestUnaryWithFallback(
+        apiKey: String,
+        modelChain: List<String>,
+        preferPro: Boolean,
+        promptParts: List<RestPart>
+    ): String {
+        val bodyJson = withContext(Dispatchers.Default) { buildRestRequestJson(promptParts) }
+        val tried = LinkedHashSet<String>()
+        var lastError: Exception? = null
+
+        val cachedForKey = if (cachedDiscoveredKey == apiKey) cachedDiscoveredModels else emptyList()
+        val initialQueue = (modelChain + cachedForKey).distinct()
+
+        suspend fun tryModels(candidates: List<String>): String? {
+            for (modelName in candidates) {
+                if (!tried.add(modelName)) continue
+                var backoffMs = 1000L
+                for (attempt in 0 until MAX_RETRY_ATTEMPTS) {
+                    try {
+                        return withTimeout(CALL_TIMEOUT_MS) {
+                            performRestUnary(apiKey, modelName, bodyJson)
+                        }
+                    } catch (e: CancellationException) {
+                        if (e is TimeoutCancellationException) {
+                            lastError = e
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (e is RestApiException) {
+                            if (e.httpCode == 400 || e.httpCode == 401 || e.httpCode == 403) {
+                                throw e
+                            }
+                            if (e.httpCode == 404) {
+                                // Model ID unavailable on this key; switch to next model immediately
+                                break
+                            }
+                        }
+                        if (!isRetryableError(e)) break
+                    }
+                    delay(backoffMs)
+                    backoffMs *= 2
+                }
+            }
+            return null
+        }
+
+        tryModels(initialQueue)?.let { return it }
+
+        // Dynamic fallback: query live /v1beta/models enabled on this API key if static IDs failed
+        val discovered = withContext(Dispatchers.IO) { fetchAvailableRestModels(apiKey, preferPro) }
+        if (discovered.isNotEmpty()) {
+            cachedDiscoveredKey = apiKey
+            cachedDiscoveredModels = discovered
+            tryModels(discovered)?.let { return it }
+        }
+
+        throw lastError ?: IllegalStateException("Gemini REST request failed")
+    }
+
+    private suspend fun streamRestWithFallback(
+        apiKey: String,
+        modelChain: List<String>,
+        preferPro: Boolean,
+        promptParts: List<RestPart>,
+        onChunk: suspend (String) -> Unit
+    ) {
+        val bodyJson = withContext(Dispatchers.Default) { buildRestRequestJson(promptParts) }
+        val tried = LinkedHashSet<String>()
+        var lastError: Exception? = null
+
+        val cachedForKey = if (cachedDiscoveredKey == apiKey) cachedDiscoveredModels else emptyList()
+        val initialQueue = (modelChain + cachedForKey).distinct()
+
+        suspend fun tryStreamModels(candidates: List<String>): Boolean {
+            for (modelName in candidates) {
+                if (!tried.add(modelName)) continue
+                var backoffMs = 1000L
+                for (attempt in 0 until MAX_RETRY_ATTEMPTS) {
+                    var emittedAny = false
+                    try {
+                        withTimeout(CALL_TIMEOUT_MS) {
+                            performRestSseStream(apiKey, modelName, bodyJson) { textPiece ->
+                                emittedAny = true
+                                onChunk(textPiece)
+                            }
+                        }
+                        if (emittedAny) return true
+                    } catch (e: CancellationException) {
+                        if (e is TimeoutCancellationException) {
+                            lastError = e
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (emittedAny) {
+                            // Do not corrupt partial stream on another model if chunks were already emitted
+                            throw e
+                        }
+                        if (e is RestApiException) {
+                            if (e.httpCode == 400 || e.httpCode == 401 || e.httpCode == 403) {
+                                throw e
+                            }
+                            if (e.httpCode == 404) {
+                                // Model ID unavailable on this key; move to next model without sleeping
+                                break
+                            }
+                        }
+                        if (!isRetryableError(e)) break
+                    }
+                    delay(backoffMs)
+                    backoffMs *= 2
+                }
+            }
+            return false
+        }
+
+        if (tryStreamModels(initialQueue)) return
+
+        // Dynamic fallback: discover live models available to this API key and stream immediately
+        val discovered = withContext(Dispatchers.IO) { fetchAvailableRestModels(apiKey, preferPro) }
+        if (discovered.isNotEmpty()) {
+            cachedDiscoveredKey = apiKey
+            cachedDiscoveredModels = discovered
+            if (tryStreamModels(discovered)) return
+        }
+
+        throw lastError ?: IllegalStateException("Gemini REST stream failed")
+    }
+
+    private fun fetchAvailableRestModels(apiKey: String, preferPro: Boolean): List<String> {
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                setRequestProperty("x-goog-api-key", apiKey)
+            }
+            try {
+                if (conn.responseCode !in 200..299) return emptyList()
+                val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val modelsArr = JSONObject(raw).optJSONArray("models") ?: return emptyList()
+                val candidates = mutableListOf<String>()
+                for (i in 0 until modelsArr.length()) {
+                    val obj = modelsArr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name").removePrefix("models/")
+                    val methods = obj.optJSONArray("supportedGenerationMethods")
+                    var supportsGenerate = false
+                    if (methods != null) {
+                        for (m in 0 until methods.length()) {
+                            if (methods.optString(m) == "generateContent") {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                    }
+                    if (supportsGenerate &&
+                        name.startsWith("gemini-") &&
+                        !name.contains("embedding") &&
+                        !name.contains("imagen") &&
+                        !name.contains("tts") &&
+                        !name.contains("audio") &&
+                        !name.contains("image") &&
+                        !name.contains("nano-banana") &&
+                        !name.contains("robotics") &&
+                        !name.contains("computer-use")
+                    ) {
+                        candidates.add(name)
+                    }
+                }
+                candidates.sortedWith(
+                    compareByDescending<String> {
+                        it.contains("3.8") || it.contains("3.5") || it.contains("4-")
+                    }.thenByDescending {
+                        if (preferPro) it.contains("pro") || it.contains("argon") else it.contains("flash")
+                    }.thenByDescending {
+                        it.contains("flash-lite") || it.contains("flash")
+                    }.thenByDescending {
+                        !it.contains("thinking") && !it.contains("exp")
+                    }
+                ).distinct().take(6)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Dynamic Gemini model discovery failed", e)
+            emptyList()
+        }
+    }
+
+    private fun performRestUnary(apiKey: String, modelName: String, bodyJson: String): String {
+        val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 20_000
+            readTimeout = 85_000
+            doOutput = true
+            setFixedLengthStreamingMode(bodyBytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        return try {
+            conn.outputStream.use { out ->
+                out.write(bodyBytes)
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                val msg = extractRestErrorMessage(raw, code)
+                throw RestApiException(code, "HTTP $code: $msg")
+            }
+            checkRestBlockOrSafety(raw)
+            extractTextFromGeminiResponseJson(raw)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun performRestSseStream(
+        apiKey: String,
+        modelName: String,
+        bodyJson: String,
+        onChunk: suspend (String) -> Unit
+    ) {
+        val bodyBytes = bodyJson.toByteArray(Charsets.UTF_8)
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelName:streamGenerateContent?alt=sse")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 20_000
+            readTimeout = 85_000
+            doOutput = true
+            setFixedLengthStreamingMode(bodyBytes.size)
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(bodyBytes)
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errRaw = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val msg = extractRestErrorMessage(errRaw, code)
+                throw RestApiException(code, "HTTP $code: $msg")
+            }
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                var line: String? = reader.readLine()
+                while (line != null) {
+                    if (line.startsWith("data:")) {
+                        val jsonStr = line.removePrefix("data:").trim()
+                        if (jsonStr.isNotEmpty() && jsonStr != "[DONE]") {
+                            val errObj = runCatching { JSONObject(jsonStr).optJSONObject("error") }.getOrNull()
+                            if (errObj != null) {
+                                val errCode = errObj.optInt("code", 500)
+                                val errMsg = errObj.optString("message", "Stream error")
+                                throw RestApiException(errCode, "HTTP $errCode: $errMsg")
+                            }
+                            checkRestBlockOrSafety(jsonStr)
+                            val textPiece = extractTextFromGeminiResponseJson(jsonStr)
+                            if (textPiece.isNotEmpty()) {
+                                onChunk(textPiece)
+                            }
+                        }
+                    }
+                    line = reader.readLine()
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun checkRestBlockOrSafety(raw: String) {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+        if (blockReason.isNotBlank()) {
+            throw IllegalStateException("ጥያቄው በAI የደህንነት መመሪያ ($blockReason) ታግዷል። እባክዎ ጽሑፉን ወይም ፎቶውን ያስተካክሉ።")
+        }
+    }
+
+    private fun extractRestErrorMessage(raw: String, code: Int): String {
+        return try {
+            val obj = JSONObject(raw)
+            obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: "API Error $code"
+        } catch (_: Exception) {
+            raw.take(200).ifBlank { "API Error $code" }
+        }
+    }
+
+    private fun extractTextFromGeminiResponseJson(raw: String): String {
+        return try {
+            val root = JSONObject(raw)
+            val candidates = root.optJSONArray("candidates") ?: return ""
+            if (candidates.length() == 0) return ""
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return ""
+            val parts = content.optJSONArray("parts") ?: return ""
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+                sb.append(t)
+            }
+            sb.toString()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    // --- Firebase AI Logic with Cross-Model 429/503 Fallback ---
+
+    private suspend fun <T> executeFirebaseUnaryWithFallback(
+        models: List<GenerativeModel>,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        var lastError: Exception? = null
+        for (model in models) {
+            var backoffMs = 1000L
+            for (attempt in 0 until 2) {
+                try {
+                    return block(model)
+                } catch (e: CancellationException) {
+                    if (e is TimeoutCancellationException) {
+                        lastError = e
+                    } else {
+                        throw e
+                    }
+                } catch (e: Exception) {
+                    lastError = e
+                    if (!isRetryableError(e)) throw e
+                }
+                delay(backoffMs)
+                backoffMs *= 2
+            }
+        }
+        throw lastError ?: IllegalStateException("Firebase AI failed")
+    }
+
+    private suspend fun streamFirebaseWithFallback(
+        models: List<GenerativeModel>,
+        block: suspend (GenerativeModel) -> Unit
+    ) {
+        var lastError: Exception? = null
+        for (model in models) {
+            var backoffMs = 1000L
+            for (attempt in 0 until 2) {
+                try {
+                    block(model)
+                    return
+                } catch (e: CancellationException) {
+                    if (e is TimeoutCancellationException) {
+                        lastError = e
+                    } else {
+                        throw e
+                    }
+                } catch (e: Exception) {
+                    lastError = e
+                    if (!isRetryableError(e)) throw e
+                }
+                delay(backoffMs)
+                backoffMs *= 2
+            }
+        }
+        throw lastError ?: IllegalStateException("Firebase AI stream failed")
+    }
+
+    private fun isRetryableError(e: Exception): Boolean {
+        if (e is RestApiException && (e.httpCode == 429 || e.httpCode == 503 || e.httpCode == 500)) {
+            return true
+        }
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("503") ||
+            msg.contains("429") ||
+            msg.contains("unavailable") ||
+            msg.contains("overloaded") ||
+            msg.contains("resource exhausted") ||
+            msg.contains("quota") ||
+            msg.contains("rate limit") ||
+            msg.contains("temporarily")
+    }
+
+    fun toAmharicError(e: Throwable, hasUserKey: Boolean = false): String {
+        val raw = (e.message ?: e.localizedMessage ?: "").lowercase()
+        return when {
+            e is TimeoutCancellationException ->
+                "የAI ትንተናው ከ90 ሰከንድ በላይ ስለወሰደ ጊዜው አልፏል። እባክዎ የፎቶዎቹን ብዛት በመቀነስ ወይም እንደገና ይሞክሩ።"
+            raw.contains("401") || raw.contains("api key not valid") || raw.contains("api_key_invalid") ->
+                "ያስገቡት Gemini API Key ትክክል አይደለም። እባክዎ ከGoogle AI Studio ትክክለኛውን ቁልፍ Copy አድርገው Paste ያድርጉ።"
+            raw.contains("403") || raw.contains("app check") ->
+                "የደህንነት ማረጋገጫ (HTTP 403) ስህተት ተፈጥሯል። እባክዎ የራስዎን Gemini API Key ከላይ ባለው ሳጥን ውስጥ ያስገቡ።"
+            raw.contains("404") || raw.contains("no longer available") || raw.contains("not found") ->
+                "የተመረጠው የGemini ሞዴል ለዚህ መለያ አልተገኘም (HTTP 404)። እባክዎ ከላይ ቅንብር ውስጥ 'ፈጣን ሞዴል (Gemini 3.8 Flash)' የሚለውን ይምረጡ ወይም እንደገና ይሞክሩ።"
+            raw.contains("429") || raw.contains("quota") || raw.contains("resource exhausted") || raw.contains("rate limit") ->
+                if (hasUserKey) {
+                    "ያስገቡት API Key የጥያቄ ገደብ (HTTP 429) ደርሷል። እባክዎ ትንሽ ቆይተው ይሞክሩ ወይም Flash ሞዴልን ይምረጡ።"
+                } else {
+                    "የጋራው ነጻ የAI ገደብ (HTTP 429) ሞልቷል። ወዲያውኑ እንዲሰራልዎ ከላይ ባለው 'Gemini API Key' ሳጥን ውስጥ የራስዎን API Key Copy-Paste አድርገው ያስገቡ!"
+                }
+            raw.contains("503") || raw.contains("overloaded") || raw.contains("unavailable") ->
+                "የGemini አገልግሎት በጊዜያዊነት ተጨናንቋል (503)። እባክዎ ጥቂት ሰከንዶች ቆይተው እንደገና ይሞክሩ።"
+            raw.contains("network") || raw.contains("unable to resolve host") || raw.contains("offline") ->
+                "የኢንተርኔት ግንኙነት የለም። መረጃዎ በአካባቢው (Offline) ተቀምጧል፤ ግንኙነት ሲመለስ ይመሳሰላል።"
+            else -> "ስህተት ተፈጥሯል፦ ${e.localizedMessage ?: "ያልታወቀ ችግር"}"
+        }
+    }
+}

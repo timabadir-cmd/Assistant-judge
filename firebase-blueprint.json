@@ -1,0 +1,89 @@
+{
+  "entities": {
+    "JudicialCase": {
+      "title": "JudicialCase",
+      "description": "A judicial case draft or imported historical precedent belonging to a judge.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "caseNumber": { "type": "string", "description": "Court case file number." },
+        "ethiopianDate": { "type": "string", "description": "Case date in Ethiopian calendar." },
+        "caseType": {
+          "type": "string",
+          "enum": ["APPEAL_JUDGMENT", "DIRECT_JUDGMENT", "DECREE"],
+          "description": "Type of judicial decision."
+        },
+        "judges": { "type": "string", "description": "Presiding judge(s) names." },
+        "plaintiffSummary": { "type": "string", "description": "Extracted or entered plaintiff/appellant summary." },
+        "defendantSummary": { "type": "string", "description": "Extracted or entered defendant/respondent summary." },
+        "draftContent": { "type": "string", "description": "Full Amharic decision or decree text." },
+        "qualityGrade": {
+          "type": "string",
+          "enum": ["UNGRADED", "BAD", "GOOD", "EXCELLENT"],
+          "description": "Quality reward grade assigned by the judge."
+        },
+        "sourceKind": {
+          "type": "string",
+          "enum": ["AI_DRAFTED", "IMPORTED_STYLE_REF"],
+          "description": "Whether drafted by AI or imported from historical archives."
+        },
+        "fileName": { "type": "string", "description": "Optional source filename for imported precedents." },
+        "keywords": { "type": "string", "description": "Array of legal keywords for semantic style matching." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": [
+        "userId",
+        "caseNumber",
+        "ethiopianDate",
+        "caseType",
+        "judges",
+        "draftContent",
+        "qualityGrade",
+        "sourceKind",
+        "keywords",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RefinementMessage": {
+      "title": "RefinementMessage",
+      "description": "A refinement discussion message attached to a specific judicial case.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "role": { "type": "string", "enum": ["USER", "MODEL"], "description": "Message author role." },
+        "messageText": { "type": "string", "description": "Amharic instruction or AI summary response." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "role", "messageText", "createdAt"]
+    },
+    "CompanionMessage": {
+      "title": "CompanionMessage",
+      "description": "A legal discussion message with Judge Nuh's Gemini judicial companion.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "role": { "type": "string", "enum": ["USER", "MODEL"], "description": "Message author role." },
+        "messageText": { "type": "string", "description": "Amharic legal discussion message." },
+        "referencedCaseId": { "type": "string", "description": "Optional referenced case ID." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
+      },
+      "required": ["userId", "role", "messageText", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/cases/{caseId}": {
+      "schema": { "$ref": "#/entities/JudicialCase" },
+      "description": "User-scoped judicial cases and imported style reference precedents."
+    },
+    "/users/{userId}/cases/{caseId}/refinements/{messageId}": {
+      "schema": { "$ref": "#/entities/RefinementMessage" },
+      "description": "Refinement chat history for a judicial case."
+    },
+    "/users/{userId}/companionChats/{messageId}": {
+      "schema": { "$ref": "#/entities/CompanionMessage" },
+      "description": "Judicial companion legal discussion history."
+    }
+  }
+}
