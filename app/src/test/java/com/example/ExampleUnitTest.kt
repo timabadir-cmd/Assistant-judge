@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.ai.GeminiJudicialService
 import com.example.ai.JudicialTemplates
 import com.example.ai.StyleLearningEngine
 import com.example.model.CaseType
@@ -60,5 +61,30 @@ class ExampleUnitTest {
         assertTrue(JudicialTemplates.buildSystemInstruction(CaseType.APPEAL_JUDGMENT).contains("TEMPLATE A"))
         assertTrue(JudicialTemplates.buildSystemInstruction(CaseType.DIRECT_JUDGMENT).contains("TEMPLATE B"))
         assertTrue(JudicialTemplates.buildSystemInstruction(CaseType.DECREE).contains("TEMPLATE C"))
+    }
+
+    @Test
+    fun `summarized arguments parser extracts case number, parties, and issues`() {
+        val raw = """
+            [[CASE_NUMBER]]
+            31742
+
+            [[PLAINTIFF_ARGUMENT]]
+            ከሳሽ የብድር ውል መሰረት 50,000 ብር እንዲከፈል ጠይቀዋል።
+
+            [[DEFENDANT_ARGUMENT]]
+            ተከሳሽ ዕዳው መከፈሉን በመግለጽ የመጀመሪያ ደረጃ መቃወሚያ አቅርበዋል።
+
+            [[PROPOSED_ISSUES]]
+            1. በግራ ቀኙ መካከል የብድር ውል መኖሩና ገንዘቡ አለመከፈሉ።
+        """.trimIndent()
+
+        val service = GeminiJudicialService()
+        val parsed = service.parseSummarizedArguments(raw, fallbackNotes = "" to "")
+
+        assertEquals("31742", parsed.detectedCaseNumber)
+        assertTrue(parsed.plaintiffSummary.contains("50,000 ብር"))
+        assertTrue(parsed.defendantSummary.contains("መቃወሚያ"))
+        assertTrue(parsed.proposedIssues.contains("1."))
     }
 }

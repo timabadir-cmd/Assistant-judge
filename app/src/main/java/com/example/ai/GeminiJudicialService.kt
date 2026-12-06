@@ -36,6 +36,13 @@ private const val MAX_RETRY_ATTEMPTS = 2
 
 private class RestApiException(val httpCode: Int, message: String) : Exception(message)
 
+data class SummarizedArgumentsResult(
+    val plaintiffSummary: String,
+    val defendantSummary: String,
+    val proposedIssues: String,
+    val detectedCaseNumber: String = ""
+)
+
 class GeminiJudicialService {
 
     @Volatile
@@ -146,7 +153,7 @@ class GeminiJudicialService {
         }
     }
 
-    fun generateDraftStream(
+    suspend fun summarizePleadings(
         option: GeminiModelOption,
         userApiKey: String,
         caseNumber: String,
@@ -155,6 +162,145 @@ class GeminiJudicialService {
         judges: String,
         plaintiffNotes: String,
         defendantNotes: String,
+        plaintiffBitmaps: List<Bitmap>,
+        defendantBitmaps: List<Bitmap>
+    ): Result<SummarizedArgumentsResult> {
+        val trimmedKey = userApiKey.trim()
+        val systemInstruction = """
+            አንተ በሐረሪ ክልል ከፍተኛ ፍርድ ቤት የዳኛ ኑህ መሀመድ የሕግ ረዳት ነህ።
+            በዚህ ደረጃ ውሳኔ ወይም ብይን ገና አትጽፍም! ተልዕኮህ የቀረቡትን የከሳሽ/ይግባኝ ባይ ክስ እና የተከሳሽ/መልስ ሰጪ መልስ ፎቶዎችንና ማስታወሻዎችን በጥንቃቄ አንብበህ (OCR)፣ የግራ ቀኙን ዋና መከራከሪያዎች፣ የቀረቡ ማስረጃዎችን፣ የገንዘብ/የንብረት ጥያቄዎችን እና ሊያዙ የሚገባቸውን ጭብጦች ለዳኛ ኑህ በግልጽ ማጠቃለል ነው።
+
+            ምላሽህን በትክክል ከዚህ በታች ባሉት 4 መለያዎች (Tags) ብቻ ከፋፍለህ አቅርብ፦
+
+            [[CASE_NUMBER]]
+            (በፎቶዎቹ ላይ የተገኘ የመዝገብ ቁጥር ካለ ቁጥሩን ብቻ ጻፍ፤ ካልተገኘ ወይም ቀድሞ ከተሰጠ '$caseNumber' ጻፍ)
+
+            [[PLAINTIFF_ARGUMENT]]
+            (የከሳሽ / ይግባኝ ባይ የክስ ወይም የይግባኝ አቤቱታ ሙሉ ማጠቃለያ በአማርኛ፦ የክስ ቀን፣ የግራ ቀኝ ስም ከተነበበ፣ ዋና ፍሬ ነገሮች፣ የተጠየቀው ዳኝነት፣ የቀረቡ ማስረጃዎች እና የተጠቀሱ የሕግ አንቀጾች)
+
+            [[DEFENDANT_ARGUMENT]]
+            (የተከሳሽ / መልስ ሰጪ መልስ ወይም የመጀመሪያ ደረጃ መቃወሚያ ሙሉ ማጠቃለያ በአማርኛ፦ የመልስ ቀን፣ የመጀመሪያ ደረጃ መቃወሚያዎች ካሉ፣ በፍሬ ነገር ላይ የሰጡት መከላከያ፣ የቀረቡ ማስረጃዎች እና የተጠየቀው ውሳኔ/ብይን)
+
+            [[PROPOSED_ISSUES]]
+            (ከግራ ቀኙ መከራከሪያ በመነሳት ፍርድ ቤቱ ሊይዛቸው የሚገቡ 1፣ 2፣ 3... ጭብጦች በቁጥር ተደርድረው)
+        """.trimIndent()
+
+        val promptHeader = buildString {
+            append("የመዝገብ መረጃ፦\n")
+            append("• የመዝገብ ቁጥር፦ ${caseNumber.ifBlank { "ከሰነዱ ይነበብ" }}\n")
+            append("• ቀን፦ $ethiopianDate\n")
+            append("• የመዝገቡ ዓይነት፦ ${caseType.amharicLabel}\n")
+            append("• ዳኛ / ዳኞች፦ $judges\n\n")
+            if (plaintiffNotes.isNotBlank()) {
+                append("የከሳሽ/ይግባኝ ባይ ክስ ማስታወሻ፦\n$plaintiffNotes\n\n")
+            }
+            if (defendantNotes.isNotBlank()) {
+                append("የተከሳሽ/መልስ ሰጪ መልስ ማስታወሻ፦\n$defendantNotes\n\n")
+            }
+            append("የተያያዙ ፎቶዎች፦ የከሳሽ/ይግባኝ ባይ (${plaintiffBitmaps.size} ፎቶዎች)፣ የተከሳሽ/መልስ ሰጪ (${defendantBitmaps.size} ፎቶዎች)።")
+        }
+
+        return try {
+            val rawResponse = if (trimmedKey.isNotEmpty()) {
+                val parts = mutableListOf<RestPart>(
+                    RestPart.Text(systemInstruction),
+                    RestPart.Text(promptHeader)
+                )
+                if (plaintiffBitmaps.isNotEmpty()) {
+                    parts.add(RestPart.Text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ==="))
+                    plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
+                }
+                if (defendantBitmaps.isNotEmpty()) {
+                    parts.add(RestPart.Text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ==="))
+                    defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
+                }
+                executeRestUnaryWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = parts
+                )
+            } else {
+                val inputContent = content {
+                    text(systemInstruction)
+                    text(promptHeader)
+                    if (plaintiffBitmaps.isNotEmpty()) {
+                        text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ===")
+                        plaintiffBitmaps.forEach { image(it) }
+                    }
+                    if (defendantBitmaps.isNotEmpty()) {
+                        text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ===")
+                        defendantBitmaps.forEach { image(it) }
+                    }
+                }
+                val response = executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
+                    withTimeout(CALL_TIMEOUT_MS) {
+                        model.generateContent(inputContent)
+                    }
+                }
+                response.text?.trim().orEmpty()
+            }
+
+            if (rawResponse.isBlank()) {
+                return Result.failure(IllegalStateException("ሞዴሉ ባዶ ማጠቃለያ መልሷል። እባክዎ ፎቶዎቹን ያረጋግጡ።"))
+            }
+
+            val parsed = parseSummarizedArguments(rawResponse, fallbackNotes = plaintiffNotes to defendantNotes)
+            Result.success(parsed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Pleadings summarization failed", e)
+            Result.failure(Exception(toAmharicError(e, hasUserKey = trimmedKey.isNotEmpty())))
+        }
+    }
+
+    internal fun parseSummarizedArguments(
+        raw: String,
+        fallbackNotes: Pair<String, String>
+    ): SummarizedArgumentsResult {
+        fun extractSection(tag: String): String {
+            val regex = Regex("""\[\[$tag\]\]\s*(.*?)(?=\[\[[A-Z_]+\]\]|\z)""", setOf(RegexOption.DOT_MATCHES_ALL))
+            return regex.find(raw)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        }
+
+        val caseNum = extractSection("CASE_NUMBER")
+            .replace("\n", " ")
+            .trim()
+            .takeIf { it.isNotBlank() && !it.contains("አልተገኘም") && !it.contains("ከሰነዱ") }
+            .orEmpty()
+
+        val pSummary = extractSection("PLAINTIFF_ARGUMENT")
+        val dSummary = extractSection("DEFENDANT_ARGUMENT")
+        val issues = extractSection("PROPOSED_ISSUES")
+
+        return if (pSummary.isNotBlank() || dSummary.isNotBlank() || issues.isNotBlank()) {
+            SummarizedArgumentsResult(
+                plaintiffSummary = pSummary.ifBlank { fallbackNotes.first.ifBlank { "የከሳሽ/ይግባኝ ባይ ክስ ማጠቃለያ አልቀረበም።" } },
+                defendantSummary = dSummary.ifBlank { fallbackNotes.second.ifBlank { "የተከሳሽ/መልስ ሰጪ መልስ አልቀረበም / በሌለበት።" } },
+                proposedIssues = issues,
+                detectedCaseNumber = caseNum
+            )
+        } else {
+            SummarizedArgumentsResult(
+                plaintiffSummary = raw.trim(),
+                defendantSummary = fallbackNotes.second.ifBlank { "የተከሳሽ መልስ በጽሑፉ ውስጥ ተካቷል።" },
+                proposedIssues = "",
+                detectedCaseNumber = caseNum
+            )
+        }
+    }
+
+    fun generateDraftStream(
+        option: GeminiModelOption,
+        userApiKey: String,
+        caseNumber: String,
+        ethiopianDate: String,
+        caseType: CaseType,
+        judges: String,
+        approvedPlaintiffSummary: String,
+        approvedDefendantSummary: String,
+        approvedIssues: String,
         plaintiffBitmaps: List<Bitmap>,
         defendantBitmaps: List<Bitmap>,
         semanticContext: SemanticStyleContext
@@ -168,16 +314,23 @@ class GeminiJudicialService {
             append("• የመዝገቡ ዓይነት፦ ${caseType.amharicLabel}\n")
             append("• ዳኛ / ዳኞች፦ $judges\n\n")
 
-            if (plaintiffNotes.isNotBlank()) {
-                append("የከሳሽ / ይግባኝ ባይ ተጨማሪ ማስታወሻ፦\n$plaintiffNotes\n\n")
+            append("=== በዳኛ ኑህ ተገምግመው የጸደቁ የግራ ቀኙ መከራከሪያዎች (JUDGE-APPROVED SUMMARY) ===\n")
+            if (approvedPlaintiffSummary.isNotBlank()) {
+                append("ሀ. የጸደቀ የከሳሽ / ይግባኝ ባይ ክስ ማጠቃለያ፦\n$approvedPlaintiffSummary\n\n")
             }
-            if (defendantNotes.isNotBlank()) {
-                append("የተከሳሽ / መልስ ሰጪ ተጨማሪ ማስታወሻ፦\n$defendantNotes\n\n")
+            if (approvedDefendantSummary.isNotBlank()) {
+                append("ለ. የጸደቀ የተከሳሽ / መልስ ሰጪ መልስ ማጠቃለያ፦\n$approvedDefendantSummary\n\n")
+            }
+            if (approvedIssues.isNotBlank()) {
+                append("ሐ. በዳኛው የጸደቁ ጭብጦች (Approved Issues)፦\n$approvedIssues\n\n")
             }
 
             append(semanticContext.promptInjectionText)
             append("\n")
-            append("ተልዕኮ፦ ከዚህ በታች የተያያዙትን የከሳሽ/ይግባኝ ባይ ፎቶዎች (${plaintiffBitmaps.size}) እና የተከሳሽ/መልስ ሰጪ ፎቶዎች (${defendantBitmaps.size}) በጥንቃቄ አንብበህ፣ ጭብጦችን ይዘህ፣ የተሟላ የ'${caseType.amharicLabel}' ረቂቅ አዘጋጅ።")
+            append(
+                "ተልዕኮ፦ ዳኛ ኑህ ከላይ የተዘረዘሩትን የከሳሽ እና የተከሳሽ መከራከሪያዎች እንዲሁም ጭብጦችን አጽድቀው ውሳኔ/ብይን እንድታዘጋጅ ትዕዛዝ ሰጥተውሃል። " +
+                    "ከላይ በጸደቀው መረጃ እና በዳኛ ኑህ '${caseType.amharicLabel}' አብነት መሰረት ሙሉ፣ ጥልቅና የተዋቀረ የአማርኛ ፍርድ/ብይን ረቂቅ ከራስጌ እስከ ፊርማ ድረስ አዘጋጅ።"
+            )
         }
 
         val accumulated = StringBuilder()
@@ -187,11 +340,11 @@ class GeminiJudicialService {
                 RestPart.Text(userPrompt)
             )
             if (plaintiffBitmaps.isNotEmpty()) {
-                parts.add(RestPart.Text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ==="))
+                parts.add(RestPart.Text("=== ማጣቀሻ የከሳሽ ፎቶዎች ==="))
                 plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
             }
             if (defendantBitmaps.isNotEmpty()) {
-                parts.add(RestPart.Text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ==="))
+                parts.add(RestPart.Text("=== ማጣቀሻ የተከሳሽ ፎቶዎች ==="))
                 defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
             }
             streamRestWithFallback(
@@ -208,11 +361,11 @@ class GeminiJudicialService {
                 text(systemPrompt)
                 text(userPrompt)
                 if (plaintiffBitmaps.isNotEmpty()) {
-                    text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፎቶዎች ===")
+                    text("=== ማጣቀሻ የከሳሽ ፎቶዎች ===")
                     plaintiffBitmaps.forEach { image(it) }
                 }
                 if (defendantBitmaps.isNotEmpty()) {
-                    text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፎቶዎች ===")
+                    text("=== ማጣቀሻ የተከሳሽ ፎቶዎች ===")
                     defendantBitmaps.forEach { image(it) }
                 }
             }
@@ -230,7 +383,7 @@ class GeminiJudicialService {
         }
 
         if (accumulated.isBlank()) {
-            throw IllegalStateException("ሞዴሉ ባዶ ረቂቅ መልሷል። እባክዎ ፎቶዎቹን ወይም መረጃውን ያረጋግጡ።")
+            throw IllegalStateException("ሞዴሉ ባዶ ረቂቅ መልሷል። እባክዎ የጸደቁትን መከራከሪያዎች ወይም መረጃውን ያረጋግጡ።")
         }
     }.flowOn(Dispatchers.IO)
 

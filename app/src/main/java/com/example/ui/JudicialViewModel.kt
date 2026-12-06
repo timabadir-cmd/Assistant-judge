@@ -57,6 +57,12 @@ data class WorkspaceState(
     val defendantNotes: String = "",
     val plaintiffPhotoUris: List<Uri> = emptyList(),
     val defendantPhotoUris: List<Uri> = emptyList(),
+    val summarizedPlaintiffArgument: String = "",
+    val summarizedDefendantArgument: String = "",
+    val summarizedIssues: String = "",
+    val hasArgumentSummary: Boolean = false,
+    val isArgumentsApproved: Boolean = false,
+    val isSummarizing: Boolean = false,
     val draftText: String = "",
     val qualityGrade: QualityGrade = QualityGrade.UNGRADED,
     val generationStatus: GenerationStatus = GenerationStatus.Idle,
@@ -315,19 +321,51 @@ class JudicialViewModel(
     fun updateDefendantNotes(value: String) = _workspace.update { it.copy(defendantNotes = value) }
 
     fun addPlaintiffPhotos(uris: List<Uri>) {
-        _workspace.update { it.copy(plaintiffPhotoUris = (it.plaintiffPhotoUris + uris).distinct()) }
+        _workspace.update {
+            it.copy(
+                plaintiffPhotoUris = (it.plaintiffPhotoUris + uris).distinct(),
+                isArgumentsApproved = false
+            )
+        }
     }
 
     fun removePlaintiffPhoto(uri: Uri) {
-        _workspace.update { it.copy(plaintiffPhotoUris = it.plaintiffPhotoUris - uri) }
+        _workspace.update {
+            it.copy(
+                plaintiffPhotoUris = it.plaintiffPhotoUris - uri,
+                isArgumentsApproved = false
+            )
+        }
     }
 
     fun addDefendantPhotos(uris: List<Uri>) {
-        _workspace.update { it.copy(defendantPhotoUris = (it.defendantPhotoUris + uris).distinct()) }
+        _workspace.update {
+            it.copy(
+                defendantPhotoUris = (it.defendantPhotoUris + uris).distinct(),
+                isArgumentsApproved = false
+            )
+        }
     }
 
     fun removeDefendantPhoto(uri: Uri) {
-        _workspace.update { it.copy(defendantPhotoUris = it.defendantPhotoUris - uri) }
+        _workspace.update {
+            it.copy(
+                defendantPhotoUris = it.defendantPhotoUris - uri,
+                isArgumentsApproved = false
+            )
+        }
+    }
+
+    fun updateSummarizedPlaintiff(value: String) {
+        _workspace.update { it.copy(summarizedPlaintiffArgument = value, isArgumentsApproved = false) }
+    }
+
+    fun updateSummarizedDefendant(value: String) {
+        _workspace.update { it.copy(summarizedDefendantArgument = value, isArgumentsApproved = false) }
+    }
+
+    fun updateSummarizedIssues(value: String) {
+        _workspace.update { it.copy(summarizedIssues = value, isArgumentsApproved = false) }
     }
 
     fun startNewCaseWorkspace() {
@@ -335,6 +373,7 @@ class JudicialViewModel(
     }
 
     fun openArchivedCaseInWorkspace(item: JudicialCase) {
+        val hasSavedArgs = item.plaintiffSummary.isNotBlank() || item.defendantSummary.isNotBlank()
         _workspace.update {
             it.copy(
                 activeCaseId = item.id,
@@ -344,6 +383,12 @@ class JudicialViewModel(
                 judges = item.judges,
                 plaintiffNotes = item.plaintiffSummary,
                 defendantNotes = item.defendantSummary,
+                summarizedPlaintiffArgument = item.plaintiffSummary,
+                summarizedDefendantArgument = item.defendantSummary,
+                summarizedIssues = "",
+                hasArgumentSummary = hasSavedArgs,
+                isArgumentsApproved = hasSavedArgs,
+                isSummarizing = false,
                 draftText = item.draftContent,
                 qualityGrade = item.qualityGrade,
                 generationStatus = GenerationStatus.Done,
@@ -355,21 +400,16 @@ class JudicialViewModel(
         _activeMenu.value = MainMenu.WORKSPACE
     }
 
-    fun generateDraft() {
+    fun summarizePleadings() {
         val state = _workspace.value
-        if (state.caseNumber.isBlank()) {
-            _workspace.update {
-                it.copy(generationStatus = GenerationStatus.Error("እባክዎ መጀመሪያ የመዝገብ ቁጥር ያስገቡ።"))
-            }
-            return
-        }
+        if (state.isSummarizing) return
         if (state.plaintiffPhotoUris.isEmpty() &&
             state.defendantPhotoUris.isEmpty() &&
             state.plaintiffNotes.isBlank() &&
             state.defendantNotes.isBlank()
         ) {
             _workspace.update {
-                it.copy(generationStatus = GenerationStatus.Error("እባክዎ የከሳሽ ወይም የተከሳሽ ፎቶዎችን ወይም ጽሑፍ ያስገቡ።"))
+                it.copy(generationStatus = GenerationStatus.Error("እባክዎ መጀመሪያ የከሳሽ ክስ እና የተከሳሽ መልስ ፎቶዎችን ወይም ጽሑፍ ያስገቡ።"))
             }
             return
         }
@@ -377,19 +417,119 @@ class JudicialViewModel(
         viewModelScope.launch {
             _workspace.update {
                 it.copy(
-                    generationStatus = GenerationStatus.Preparing("ፎቶዎችን በማመቻቸት እና ከማህደር የዳኛ ኑህ ስልት በመፈለግ ላይ..."),
+                    isSummarizing = true,
+                    isArgumentsApproved = false,
+                    generationStatus = GenerationStatus.Preparing("የክስ እና የመልስ ፎቶዎችን በማመቻቸት መከራከሪያዎችን እያጠቃለለ ነው...")
+                )
+            }
+
+            val plaintiffBitmaps = state.plaintiffPhotoUris.mapNotNull {
+                MediaAndDocumentUtils.compressUriToOptimizedBitmap(appContext, it)
+            }
+            val defendantBitmaps = state.defendantPhotoUris.mapNotNull {
+                MediaAndDocumentUtils.compressUriToOptimizedBitmap(appContext, it)
+            }
+
+            try {
+                val res = geminiService.summarizePleadings(
+                    option = selectedModel.value,
+                    userApiKey = userApiKey.value.trim(),
+                    caseNumber = state.caseNumber.trim(),
+                    ethiopianDate = state.ethiopianDate.trim(),
+                    caseType = state.caseType,
+                    judges = state.judges.trim().ifBlank { "ኑህ መሀመድ" },
+                    plaintiffNotes = state.plaintiffNotes.trim(),
+                    defendantNotes = state.defendantNotes.trim(),
+                    plaintiffBitmaps = plaintiffBitmaps,
+                    defendantBitmaps = defendantBitmaps
+                )
+                res.fold(
+                    onSuccess = { summary ->
+                        _workspace.update { cur ->
+                            cur.copy(
+                                caseNumber = cur.caseNumber.ifBlank { summary.detectedCaseNumber },
+                                summarizedPlaintiffArgument = summary.plaintiffSummary,
+                                summarizedDefendantArgument = summary.defendantSummary,
+                                summarizedIssues = summary.proposedIssues,
+                                hasArgumentSummary = true,
+                                isArgumentsApproved = false,
+                                isSummarizing = false,
+                                generationStatus = GenerationStatus.Idle
+                            )
+                        }
+                        _toastEvents.tryEmit("የግራ ቀኙ መከራከሪያ ተጠቃሏል። እባክዎ ገምግመው ያጽድቁ።")
+                        JudicialNotificationHelper.notifyTaskResult(
+                            context = appContext,
+                            notificationId = 1005,
+                            title = "የግራ ቀኙ መከራከሪያ ተጠቃሏል",
+                            message = "ማጠቃለያውን ገምግመው ሲያጸድቁ ውሳኔ/ብይን ማዘጋጀቱን ይጀምራል።"
+                        )
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: geminiService.toAmharicError(err, hasUserKey = userApiKey.value.isNotBlank())
+                        _workspace.update {
+                            it.copy(
+                                isSummarizing = false,
+                                generationStatus = GenerationStatus.Error(msg)
+                            )
+                        }
+                        JudicialNotificationHelper.notifyTaskResult(
+                            context = appContext,
+                            notificationId = 1002,
+                            title = "መከራከሪያዎችን ማጠቃለል አልተሳካም",
+                            message = msg
+                        )
+                    }
+                )
+            } finally {
+                plaintiffBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+                defendantBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            }
+        }
+    }
+
+    fun approveAndGenerateDraft() {
+        val state = _workspace.value
+        if (state.isSummarizing) return
+        if (!state.hasArgumentSummary) {
+            _workspace.update {
+                it.copy(generationStatus = GenerationStatus.Error("ውሳኔ ከመጀመሩ በፊት መጀመሪያ «መከራከሪያዎችን አጠቃልል» የሚለውን ይጫኑ እና ማጠቃለያውን ያጽድቁ።"))
+            }
+            return
+        }
+        if (state.caseNumber.isBlank()) {
+            _workspace.update {
+                it.copy(generationStatus = GenerationStatus.Error("እባክዎ መጀመሪያ የመዝገብ ቁጥር ያስገቡ።"))
+            }
+            return
+        }
+        val approvedPlaintiff = state.summarizedPlaintiffArgument.trim()
+        val approvedDefendant = state.summarizedDefendantArgument.trim()
+        val approvedIssues = state.summarizedIssues.trim()
+        if (approvedPlaintiff.isBlank() && approvedDefendant.isBlank()) {
+            _workspace.update {
+                it.copy(generationStatus = GenerationStatus.Error("የጸደቀ የከሳሽ ወይም የተከሳሽ መከራከሪያ ጽሑፍ ባዶ ነው።"))
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _workspace.update {
+                it.copy(
+                    isArgumentsApproved = true,
+                    generationStatus = GenerationStatus.Preparing("በጸደቁት መከራከሪያዎችና ከማህደር በተገኘ የዳኛ ኑህ ስልት ረቂቅ እየተዘጋጀ ነው..."),
                     draftText = ""
                 )
             }
 
-            // 1. Pre-processing Semantic Search on stored historical cases
+            // 1. Pre-processing Semantic Search on stored historical cases using approved summary
             val storedCases = repository.getAllCasesSnapshot(currentUserId)
             val semanticContext = StyleLearningEngine.buildSemanticStyleContext(
                 allCases = storedCases,
                 targetCaseType = state.caseType,
                 currentCaseNumber = state.caseNumber,
                 currentJudges = state.judges,
-                currentQueryText = "${state.plaintiffNotes} ${state.defendantNotes}"
+                currentQueryText = "$approvedPlaintiff $approvedDefendant $approvedIssues"
             )
             val matchInfo = if (semanticContext.matchedPrecedents.isNotEmpty()) {
                 val nums = semanticContext.matchedPrecedents.joinToString("፣ ") { "መ/ቁ ${it.sourceCase.caseNumber}" }
@@ -398,20 +538,6 @@ class JudicialViewModel(
                 "በመደበኛው የዳኛ ኑህ ${state.caseType.amharicLabel} አብነት እየተዘጋጀ ነው።"
             }
             _workspace.update { it.copy(semanticMatchSummary = matchInfo) }
-
-            // 2. Client-side Image Compression (1280px max, 0.8 JPEG)
-            val plaintiffBitmaps = state.plaintiffPhotoUris.mapNotNull {
-                MediaAndDocumentUtils.compressUriToOptimizedBitmap(appContext, it)
-            }
-            val defendantBitmaps = state.defendantPhotoUris.mapNotNull {
-                MediaAndDocumentUtils.compressUriToOptimizedBitmap(appContext, it)
-            }
-
-            _workspace.update {
-                it.copy(
-                    generationStatus = GenerationStatus.Preparing("Gemini ፎቶዎችን እያነበበ፣ ጭብጥ እየያዘና ረቂቅ እያዘጋጀ ነው...")
-                )
-            }
 
             try {
                 val activeKey = userApiKey.value.trim()
@@ -423,10 +549,11 @@ class JudicialViewModel(
                     ethiopianDate = state.ethiopianDate.trim(),
                     caseType = state.caseType,
                     judges = state.judges.trim().ifBlank { "ኑህ መሀመድ" },
-                    plaintiffNotes = state.plaintiffNotes.trim(),
-                    defendantNotes = state.defendantNotes.trim(),
-                    plaintiffBitmaps = plaintiffBitmaps,
-                    defendantBitmaps = defendantBitmaps,
+                    approvedPlaintiffSummary = approvedPlaintiff,
+                    approvedDefendantSummary = approvedDefendant,
+                    approvedIssues = approvedIssues,
+                    plaintiffBitmaps = emptyList(),
+                    defendantBitmaps = emptyList(),
                     semanticContext = semanticContext
                 ).collect { streamed ->
                     finalDraft = streamed
@@ -438,7 +565,7 @@ class JudicialViewModel(
                     }
                 }
 
-                // 3. Offline-first save to Room + Firestore sync
+                // 2. Offline-first save to Room + Firestore sync (storing approved summaries too)
                 val caseId = state.activeCaseId ?: UUID.randomUUID().toString()
                 val newCase = JudicialCase(
                     id = caseId,
@@ -447,8 +574,8 @@ class JudicialViewModel(
                     ethiopianDate = state.ethiopianDate.trim(),
                     caseType = state.caseType,
                     judges = state.judges.trim().ifBlank { "ኑህ መሀመድ" },
-                    plaintiffSummary = state.plaintiffNotes.trim(),
-                    defendantSummary = state.defendantNotes.trim(),
+                    plaintiffSummary = approvedPlaintiff,
+                    defendantSummary = approvedDefendant,
                     draftContent = finalDraft,
                     qualityGrade = QualityGrade.UNGRADED,
                     sourceKind = SourceKind.AI_DRAFTED,
@@ -486,9 +613,6 @@ class JudicialViewModel(
                     title = "የAI ረቂቅ ዝግጅት አልተሳካም",
                     message = errMsg
                 )
-            } finally {
-                plaintiffBitmaps.forEach { if (!it.isRecycled) it.recycle() }
-                defendantBitmaps.forEach { if (!it.isRecycled) it.recycle() }
             }
         }
     }

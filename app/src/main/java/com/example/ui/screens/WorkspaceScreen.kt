@@ -27,13 +27,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NoteAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FactCheck
+import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Verified
@@ -95,6 +98,8 @@ import com.example.ui.theme.ObsidianMidnight
 import com.example.ui.theme.RoyalSapphire
 import com.example.ui.theme.RoyalSapphireContainer
 import com.example.ui.theme.VioletIndigo
+import com.example.ui.theme.WarmAmber
+import com.example.ui.theme.WarmAmberContainer
 
 @Composable
 fun WorkspaceScreen(
@@ -113,7 +118,11 @@ fun WorkspaceScreen(
     onRemovePlaintiffPhoto: (Uri) -> Unit,
     onAddDefendantPhotos: (List<Uri>) -> Unit,
     onRemoveDefendantPhoto: (Uri) -> Unit,
-    onGenerateDraft: () -> Unit,
+    onSummarizeArguments: () -> Unit,
+    onSummarizedPlaintiffChange: (String) -> Unit,
+    onSummarizedDefendantChange: (String) -> Unit,
+    onSummarizedIssuesChange: (String) -> Unit,
+    onApproveAndGenerateDraft: () -> Unit,
     onNewCase: () -> Unit,
     onDraftTextChange: (String) -> Unit,
     onSaveDraftEdits: () -> Unit,
@@ -139,16 +148,80 @@ fun WorkspaceScreen(
         if (uris.isNotEmpty()) onAddDefendantPhotos(uris)
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val isSplitFoldable = maxWidth >= 760.dp
-        if (isSplitFoldable) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.Top
-            ) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        WorkflowStepStrip(state = state)
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isSplitFoldable = maxWidth >= 760.dp
+            if (isSplitFoldable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        InputsAndPhotosColumn(
+                            state = state,
+                            onCaseNumberChange = onCaseNumberChange,
+                            onDateChange = onDateChange,
+                            onCaseTypeChange = onCaseTypeChange,
+                            onJudgesChange = onJudgesChange,
+                            onToggleCoJudge = onToggleCoJudge,
+                            onPlaintiffNotesChange = onPlaintiffNotesChange,
+                            onDefendantNotesChange = onDefendantNotesChange,
+                            onPickPlaintiffPhotos = {
+                                plaintiffPhotoLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onRemovePlaintiffPhoto = onRemovePlaintiffPhoto,
+                            onPickDefendantPhotos = {
+                                defendantPhotoLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onRemoveDefendantPhoto = onRemoveDefendantPhoto,
+                            onSummarizeArguments = onSummarizeArguments,
+                            onSummarizedPlaintiffChange = onSummarizedPlaintiffChange,
+                            onSummarizedDefendantChange = onSummarizedDefendantChange,
+                            onSummarizedIssuesChange = onSummarizedIssuesChange,
+                            onApproveAndGenerateDraft = onApproveAndGenerateDraft,
+                            onNewCase = onNewCase
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1.08f),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        DraftViewerAndChatsColumn(
+                            state = state,
+                            refinements = refinements,
+                            companionChats = companionChats,
+                            archivedCount = archivedCount,
+                            onDraftTextChange = onDraftTextChange,
+                            onSaveDraftEdits = onSaveDraftEdits,
+                            onExportActivePdf = onExportActivePdf,
+                            onGradeDraft = onGradeDraft,
+                            onRefinementInputChange = onRefinementInputChange,
+                            onSendRefinement = onSendRefinement,
+                            onToggleCompanion = onToggleCompanion,
+                            onCompanionInputChange = onCompanionInputChange,
+                            onSendCompanion = onSendCompanion,
+                            onClearCompanion = onClearCompanion,
+                            onNotifyCopied = onNotifyCopied
+                        )
+                    }
+                }
+            } else {
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     InputsAndPhotosColumn(
@@ -172,15 +245,14 @@ fun WorkspaceScreen(
                             )
                         },
                         onRemoveDefendantPhoto = onRemoveDefendantPhoto,
-                        onGenerateDraft = onGenerateDraft,
+                        onSummarizeArguments = onSummarizeArguments,
+                        onSummarizedPlaintiffChange = onSummarizedPlaintiffChange,
+                        onSummarizedDefendantChange = onSummarizedDefendantChange,
+                        onSummarizedIssuesChange = onSummarizedIssuesChange,
+                        onApproveAndGenerateDraft = onApproveAndGenerateDraft,
                         onNewCase = onNewCase
                     )
-                }
 
-                Column(
-                    modifier = Modifier.weight(1.08f),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
                     DraftViewerAndChatsColumn(
                         state = state,
                         refinements = refinements,
@@ -200,55 +272,89 @@ fun WorkspaceScreen(
                     )
                 }
             }
-        } else {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                InputsAndPhotosColumn(
-                    state = state,
-                    onCaseNumberChange = onCaseNumberChange,
-                    onDateChange = onDateChange,
-                    onCaseTypeChange = onCaseTypeChange,
-                    onJudgesChange = onJudgesChange,
-                    onToggleCoJudge = onToggleCoJudge,
-                    onPlaintiffNotesChange = onPlaintiffNotesChange,
-                    onDefendantNotesChange = onDefendantNotesChange,
-                    onPickPlaintiffPhotos = {
-                        plaintiffPhotoLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    onRemovePlaintiffPhoto = onRemovePlaintiffPhoto,
-                    onPickDefendantPhotos = {
-                        defendantPhotoLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    onRemoveDefendantPhoto = onRemoveDefendantPhoto,
-                    onGenerateDraft = onGenerateDraft,
-                    onNewCase = onNewCase
-                )
-
-                DraftViewerAndChatsColumn(
-                    state = state,
-                    refinements = refinements,
-                    companionChats = companionChats,
-                    archivedCount = archivedCount,
-                    onDraftTextChange = onDraftTextChange,
-                    onSaveDraftEdits = onSaveDraftEdits,
-                    onExportActivePdf = onExportActivePdf,
-                    onGradeDraft = onGradeDraft,
-                    onRefinementInputChange = onRefinementInputChange,
-                    onSendRefinement = onSendRefinement,
-                    onToggleCompanion = onToggleCompanion,
-                    onCompanionInputChange = onCompanionInputChange,
-                    onSendCompanion = onSendCompanion,
-                    onClearCompanion = onClearCompanion,
-                    onNotifyCopied = onNotifyCopied
-                )
-            }
         }
+    }
+}
+
+@Composable
+private fun WorkflowStepStrip(state: WorkspaceState) {
+    val activeStep = when {
+        state.isArgumentsApproved || state.draftText.isNotBlank() ||
+            state.generationStatus is GenerationStatus.Preparing ||
+            state.generationStatus is GenerationStatus.Streaming -> 3
+        state.hasArgumentSummary -> 2
+        else -> 1
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        StepBadgePill(
+            label = "1. ክስ እና መልስ",
+            isCurrent = activeStep == 1,
+            isDone = state.hasArgumentSummary,
+            accent = EmeraldTeal
+        )
+        StepBadgePill(
+            label = "2. ማጠቃለያ እና ማጽደቅ",
+            isCurrent = activeStep == 2,
+            isDone = state.isArgumentsApproved,
+            accent = WarmAmber
+        )
+        StepBadgePill(
+            label = "3. ውሳኔ / ብይን",
+            isCurrent = activeStep == 3,
+            isDone = state.draftText.isNotBlank() && state.generationStatus is GenerationStatus.Done,
+            accent = ImperialGold
+        )
+    }
+}
+
+@Composable
+private fun StepBadgePill(
+    label: String,
+    isCurrent: Boolean,
+    isDone: Boolean,
+    accent: Color
+) {
+    val bgColor = when {
+        isCurrent -> accent.copy(alpha = 0.2f)
+        isDone -> EmeraldTealContainer
+        else -> JudicialNavyCard
+    }
+    val borderColor = when {
+        isCurrent -> accent
+        isDone -> EmeraldTeal.copy(alpha = 0.6f)
+        else -> JudicialBorder
+    }
+    val textColor = when {
+        isCurrent -> accent
+        isDone -> EmeraldTeal
+        else -> MutedSlate
+    }
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(50))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (isDone && !isCurrent) {
+            Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EmeraldTeal, modifier = Modifier.size(14.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor,
+            fontWeight = if (isCurrent || isDone) FontWeight.Bold else FontWeight.Normal
+        )
     }
 }
 
@@ -266,7 +372,11 @@ private fun InputsAndPhotosColumn(
     onRemovePlaintiffPhoto: (Uri) -> Unit,
     onPickDefendantPhotos: () -> Unit,
     onRemoveDefendantPhoto: (Uri) -> Unit,
-    onGenerateDraft: () -> Unit,
+    onSummarizeArguments: () -> Unit,
+    onSummarizedPlaintiffChange: (String) -> Unit,
+    onSummarizedDefendantChange: (String) -> Unit,
+    onSummarizedIssuesChange: (String) -> Unit,
+    onApproveAndGenerateDraft: () -> Unit,
     onNewCase: () -> Unit
 ) {
     // 1. Case Metadata Card
@@ -432,43 +542,71 @@ private fun InputsAndPhotosColumn(
         onNotesChange = onDefendantNotesChange
     )
 
-    // 4. Primary Generate Button & Loading Progress
-    val isGenerating = state.generationStatus is GenerationStatus.Preparing ||
+    // 4. Stage 1 Summarize Button & Stage 2 Judge Review/Approval
+    val isDrafting = state.generationStatus is GenerationStatus.Preparing ||
         state.generationStatus is GenerationStatus.Streaming
+    val isBusy = state.isSummarizing || isDrafting
 
-    Button(
-        onClick = onGenerateDraft,
-        enabled = !isGenerating,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(58.dp)
-            .testTag("generate_draft_button"),
-        shape = RoundedCornerShape(18.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = ImperialGold,
-            contentColor = ObsidianMidnight,
-            disabledContainerColor = ImperialGold.copy(alpha = 0.4f)
-        )
-    ) {
-        if (isGenerating) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(22.dp),
-                color = ObsidianMidnight,
-                strokeWidth = 2.5.dp
+    if (!state.hasArgumentSummary) {
+        Button(
+            onClick = onSummarizeArguments,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(58.dp)
+                .testTag("summarize_arguments_button"),
+            shape = RoundedCornerShape(18.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ImperialGold,
+                contentColor = ObsidianMidnight,
+                disabledContainerColor = ImperialGold.copy(alpha = 0.4f)
             )
-            Spacer(Modifier.width(10.dp))
-            Text("ረቂቅ በመዘጋጀት ላይ...", fontWeight = FontWeight.Bold)
-        } else {
-            Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
-            Spacer(Modifier.width(10.dp))
-            Text("ውሳኔ/ብይን ረቂቅ እና ጭብጥ አዘጋጅ", fontWeight = FontWeight.Bold)
+        ) {
+            if (state.isSummarizing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    color = ObsidianMidnight,
+                    strokeWidth = 2.5.dp
+                )
+                Spacer(Modifier.width(10.dp))
+                Text("መከራከሪያዎችን በማንበብና በማጠቃለል ላይ...", fontWeight = FontWeight.Bold)
+            } else {
+                Icon(Icons.Rounded.Summarize, contentDescription = null)
+                Spacer(Modifier.width(10.dp))
+                Text("1. የክስ እና የመልስ መከራከሪያዎችን አጠቃልል", fontWeight = FontWeight.Bold)
+            }
+        }
+    } else {
+        OutlinedButton(
+            onClick = onSummarizeArguments,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("summarize_arguments_button"),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            if (state.isSummarizing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = ImperialGold,
+                    strokeWidth = 2.dp
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("በድጋሚ በማጠቃለል ላይ...", color = ImperialGold)
+            } else {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = EmeraldTeal, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("መከራከሪያዎችን እንደገና አጠቃልል", color = EmeraldTeal, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 
-    AnimatedVisibility(visible = isGenerating) {
-        val statusText = when (val st = state.generationStatus) {
-            is GenerationStatus.Preparing -> st.message
-            GenerationStatus.Streaming -> "Gemini የዳኛ ኑህን አጻጻፍ ተከትሎ ውሳኔውን እየጻፈ ነው..."
+    AnimatedVisibility(visible = isBusy) {
+        val statusText = when {
+            state.isSummarizing -> "Gemini የከሳሽ ክስና የተከሳሽ መልስ ፎቶዎችን በማንበብ መከራከሪያዎችን እያጠቃለለ ነው..."
+            state.generationStatus is GenerationStatus.Preparing -> state.generationStatus.message
+            state.generationStatus is GenerationStatus.Streaming -> "Gemini በጸደቁት መከራከሪያዎችና በዳኛ ኑህ አጻጻፍ ውሳኔውን እየጻፈ ነው..."
             else -> ""
         }
         Card(
@@ -485,6 +623,150 @@ private fun InputsAndPhotosColumn(
                     color = ImperialGold,
                     trackColor = JudicialNavyDeep
                 )
+            }
+        }
+    }
+
+    // Stage 2: Editable Argument Summary Review & Explicit Judge Approval Gate
+    AnimatedVisibility(visible = state.hasArgumentSummary) {
+        val reviewAccent = if (state.isArgumentsApproved) EmeraldTeal else WarmAmber
+        val badgeContainer = if (state.isArgumentsApproved) EmeraldTealContainer else WarmAmberContainer
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.5.dp, reviewAccent.copy(alpha = 0.6f), RoundedCornerShape(20.dp)),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = JudicialNavyElevated)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.FactCheck,
+                            contentDescription = null,
+                            tint = reviewAccent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Text(
+                            text = "2. የግራ ቀኙ መከራከሪያ ማጠቃለያ",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = IvoryParchment,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(badgeContainer)
+                            .border(1.dp, reviewAccent.copy(alpha = 0.6f), RoundedCornerShape(50))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (state.isArgumentsApproved) {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = EmeraldTeal,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = if (state.isArgumentsApproved) "ጸድቋል" else "ማጽደቅ ይጠበቃል",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = reviewAccent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Text(
+                    text = "ከታች ያለውን የከሳሽ እና የተከሳሽ መከራከሪያ ማጠቃለያ ያረጋግጡ (ካስፈለገም ያርሙ)። ከዚያም «አጽድቄያለሁ — ውሳኔ/ብይን ረቂቅ ጀምር» ሲሉ ውሳኔው ይዘጋጃል።",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedSlate
+                )
+
+                OutlinedTextField(
+                    value = state.summarizedPlaintiffArgument,
+                    onValueChange = onSummarizedPlaintiffChange,
+                    label = { Text("የከሳሽ / ይግባኝ ባይ ክስ መከራከሪያ ማጠቃለያ") },
+                    modifier = Modifier.fillMaxWidth().testTag("summary_plaintiff_input"),
+                    colors = judicialTextFieldColors(),
+                    shape = RoundedCornerShape(12.dp),
+                    minLines = 3,
+                    maxLines = 8
+                )
+
+                OutlinedTextField(
+                    value = state.summarizedDefendantArgument,
+                    onValueChange = onSummarizedDefendantChange,
+                    label = { Text("የተከሳሽ / መልስ ሰጪ መልስ መከራከሪያ ማጠቃለያ") },
+                    modifier = Modifier.fillMaxWidth().testTag("summary_defendant_input"),
+                    colors = judicialTextFieldColors(),
+                    shape = RoundedCornerShape(12.dp),
+                    minLines = 3,
+                    maxLines = 8
+                )
+
+                OutlinedTextField(
+                    value = state.summarizedIssues,
+                    onValueChange = onSummarizedIssuesChange,
+                    label = { Text("የተለዩ ጭብጦች (Proposed Issues — አማራጭ)") },
+                    modifier = Modifier.fillMaxWidth().testTag("summary_issues_input"),
+                    colors = judicialTextFieldColors(),
+                    shape = RoundedCornerShape(12.dp),
+                    minLines = 2,
+                    maxLines = 6
+                )
+
+                Button(
+                    onClick = onApproveAndGenerateDraft,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .testTag("approve_and_generate_button"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ImperialGold,
+                        contentColor = ObsidianMidnight,
+                        disabledContainerColor = ImperialGold.copy(alpha = 0.4f)
+                    )
+                ) {
+                    if (isDrafting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = ObsidianMidnight,
+                            strokeWidth = 2.5.dp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("ውሳኔ/ብይን በመዘጋጀት ላይ...", fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(Icons.Rounded.Gavel, contentDescription = null)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = if (state.draftText.isNotBlank()) {
+                                "አጽድቄያለሁ — ውሳኔ/ብይን በድጋሚ አዘጋጅ"
+                            } else {
+                                "2. አጽድቄያለሁ — ውሳኔ/ብይን ረቂቅ ጀምር"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
     }
@@ -737,7 +1019,7 @@ private fun DraftViewerAndChatsColumn(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "የከሳሽና የተከሳሽ ፎቶዎችን ከመረጡ በኋላ «ውሳኔ/ብይን ረቂቅ እና ጭብጥ አዘጋጅ» የሚለውን ቁልፍ ይጫኑ።",
+                        text = "መጀመሪያ የከሳሽና የተከሳሽ ፎቶዎችን ወይም ጽሑፍ አጠቃለው ይመልከቱ፤ ከዚያም «አጽድቄያለሁ — ውሳኔ/ብይን ረቂቅ ጀምር» የሚለውን ሲጫኑ ረቂቁ እዚህ ይዘጋጃል።",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedSlate
                     )
