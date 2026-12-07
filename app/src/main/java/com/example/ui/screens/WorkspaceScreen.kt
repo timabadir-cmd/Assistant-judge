@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -21,14 +23,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.NoteAdd
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FactCheck
@@ -65,22 +64,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import androidx.core.content.ContextCompat
+import com.example.ai.LiveVoiceMode
+import com.example.ai.LiveVoiceState
+import com.example.ai.TranslationPair
+import com.example.model.AttachedDocAttachment
 import com.example.model.CaseType
 import com.example.model.ChatMessageItem
 import com.example.model.ChatRole
 import com.example.model.QualityGrade
+import com.example.ui.AudioTarget
 import com.example.ui.GenerationStatus
 import com.example.ui.WorkspaceState
 import com.example.ui.components.CompanionChatSection
+import com.example.ui.components.EvidenceSectionCard
 import com.example.ui.theme.CrimsonCoral
 import com.example.ui.theme.CrimsonCoralContainer
 import com.example.ui.theme.EmeraldTeal
@@ -101,12 +105,28 @@ import com.example.ui.theme.VioletIndigo
 import com.example.ui.theme.WarmAmber
 import com.example.ui.theme.WarmAmberContainer
 
+private enum class PendingMicAction {
+    RECORD_PLAINTIFF,
+    RECORD_DEFENDANT,
+    RECORD_COMPANION,
+    LIVE_VOICE
+}
+
+private val SUPPORTED_DOC_MIME_TYPES = arrayOf(
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "text/plain"
+)
+
 @Composable
 fun WorkspaceScreen(
     state: WorkspaceState,
     refinements: List<ChatMessageItem>,
     companionChats: List<ChatMessageItem>,
     archivedCount: Int,
+    liveVoiceState: LiveVoiceState,
     onCaseNumberChange: (String) -> Unit,
     onDateChange: (String) -> Unit,
     onCaseTypeChange: (CaseType) -> Unit,
@@ -118,6 +138,13 @@ fun WorkspaceScreen(
     onRemovePlaintiffPhoto: (Uri) -> Unit,
     onAddDefendantPhotos: (List<Uri>) -> Unit,
     onRemoveDefendantPhoto: (Uri) -> Unit,
+    onAddPlaintiffDocs: (List<Uri>) -> Unit,
+    onRemovePlaintiffDoc: (String) -> Unit,
+    onAddDefendantDocs: (List<Uri>) -> Unit,
+    onRemoveDefendantDoc: (String) -> Unit,
+    onAnalyzeDoc: (AttachedDocAttachment, Boolean) -> Unit,
+    onToggleRecordAudio: (AudioTarget) -> Unit,
+    onTranscribeAudioUri: (Uri, AudioTarget) -> Unit,
     onSummarizeArguments: () -> Unit,
     onSummarizedPlaintiffChange: (String) -> Unit,
     onSummarizedDefendantChange: (String) -> Unit,
@@ -134,8 +161,52 @@ fun WorkspaceScreen(
     onCompanionInputChange: (String) -> Unit,
     onSendCompanion: () -> Unit,
     onClearCompanion: () -> Unit,
-    onNotifyCopied: () -> Unit
+    onToggleGoogleSearch: (Boolean) -> Unit,
+    onSelectLiveMode: (LiveVoiceMode) -> Unit,
+    onSelectTranslationPair: (TranslationPair) -> Unit,
+    onToggleLiveSession: () -> Unit,
+    onClearLiveTranscripts: () -> Unit,
+    onNotifyCopied: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    var pendingMicAction by remember { mutableStateOf<PendingMicAction?>(null) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingMicAction
+        pendingMicAction = null
+        if (granted) {
+            when (action) {
+                PendingMicAction.RECORD_PLAINTIFF -> onToggleRecordAudio(AudioTarget.PLAINTIFF)
+                PendingMicAction.RECORD_DEFENDANT -> onToggleRecordAudio(AudioTarget.DEFENDANT)
+                PendingMicAction.RECORD_COMPANION -> onToggleRecordAudio(AudioTarget.COMPANION)
+                PendingMicAction.LIVE_VOICE -> onToggleLiveSession()
+                null -> Unit
+            }
+        } else {
+            onShowMessage("ድምፅ ለመቅዳት ወይም ቀጥታ የድምፅ ውይይት ለመጠቀም የማይክሮፎን ፈቃድ (Microphone Permission) ያስፈልጋል።")
+        }
+    }
+
+    fun runWithMicPermission(action: PendingMicAction, isAlreadyActive: Boolean, block: () -> Unit) {
+        if (isAlreadyActive) {
+            block()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            block()
+        } else {
+            pendingMicAction = action
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val plaintiffPhotoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
     ) { uris ->
@@ -146,6 +217,36 @@ fun WorkspaceScreen(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
     ) { uris ->
         if (uris.isNotEmpty()) onAddDefendantPhotos(uris)
+    }
+
+    val plaintiffDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onAddPlaintiffDocs(uris)
+    }
+
+    val defendantDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onAddDefendantDocs(uris)
+    }
+
+    val plaintiffAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) onTranscribeAudioUri(uri, AudioTarget.PLAINTIFF)
+    }
+
+    val defendantAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) onTranscribeAudioUri(uri, AudioTarget.DEFENDANT)
+    }
+
+    val companionAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) onTranscribeAudioUri(uri, AudioTarget.COMPANION)
     }
 
     Column(
@@ -187,6 +288,25 @@ fun WorkspaceScreen(
                                 )
                             },
                             onRemoveDefendantPhoto = onRemoveDefendantPhoto,
+                            onPickPlaintiffDocs = { plaintiffDocLauncher.launch(SUPPORTED_DOC_MIME_TYPES) },
+                            onRemovePlaintiffDoc = onRemovePlaintiffDoc,
+                            onPickDefendantDocs = { defendantDocLauncher.launch(SUPPORTED_DOC_MIME_TYPES) },
+                            onRemoveDefendantDoc = onRemoveDefendantDoc,
+                            onAnalyzeDoc = onAnalyzeDoc,
+                            onTogglePlaintiffRecord = {
+                                runWithMicPermission(
+                                    PendingMicAction.RECORD_PLAINTIFF,
+                                    isAlreadyActive = state.activeRecordingTarget != null
+                                ) { onToggleRecordAudio(AudioTarget.PLAINTIFF) }
+                            },
+                            onPickPlaintiffAudioFile = { plaintiffAudioLauncher.launch("audio/*") },
+                            onToggleDefendantRecord = {
+                                runWithMicPermission(
+                                    PendingMicAction.RECORD_DEFENDANT,
+                                    isAlreadyActive = state.activeRecordingTarget != null
+                                ) { onToggleRecordAudio(AudioTarget.DEFENDANT) }
+                            },
+                            onPickDefendantAudioFile = { defendantAudioLauncher.launch("audio/*") },
                             onSummarizeArguments = onSummarizeArguments,
                             onSummarizedPlaintiffChange = onSummarizedPlaintiffChange,
                             onSummarizedDefendantChange = onSummarizedDefendantChange,
@@ -205,6 +325,7 @@ fun WorkspaceScreen(
                             refinements = refinements,
                             companionChats = companionChats,
                             archivedCount = archivedCount,
+                            liveVoiceState = liveVoiceState,
                             onDraftTextChange = onDraftTextChange,
                             onSaveDraftEdits = onSaveDraftEdits,
                             onExportActivePdf = onExportActivePdf,
@@ -215,6 +336,23 @@ fun WorkspaceScreen(
                             onCompanionInputChange = onCompanionInputChange,
                             onSendCompanion = onSendCompanion,
                             onClearCompanion = onClearCompanion,
+                            onToggleGoogleSearch = onToggleGoogleSearch,
+                            onToggleCompanionRecord = {
+                                runWithMicPermission(
+                                    PendingMicAction.RECORD_COMPANION,
+                                    isAlreadyActive = state.activeRecordingTarget != null
+                                ) { onToggleRecordAudio(AudioTarget.COMPANION) }
+                            },
+                            onPickCompanionAudioFile = { companionAudioLauncher.launch("audio/*") },
+                            onSelectLiveMode = onSelectLiveMode,
+                            onSelectTranslationPair = onSelectTranslationPair,
+                            onToggleLiveSession = {
+                                runWithMicPermission(
+                                    PendingMicAction.LIVE_VOICE,
+                                    isAlreadyActive = liveVoiceState.isActive || liveVoiceState.isConnecting
+                                ) { onToggleLiveSession() }
+                            },
+                            onClearLiveTranscripts = onClearLiveTranscripts,
                             onNotifyCopied = onNotifyCopied
                         )
                     }
@@ -245,6 +383,25 @@ fun WorkspaceScreen(
                             )
                         },
                         onRemoveDefendantPhoto = onRemoveDefendantPhoto,
+                        onPickPlaintiffDocs = { plaintiffDocLauncher.launch(SUPPORTED_DOC_MIME_TYPES) },
+                        onRemovePlaintiffDoc = onRemovePlaintiffDoc,
+                        onPickDefendantDocs = { defendantDocLauncher.launch(SUPPORTED_DOC_MIME_TYPES) },
+                        onRemoveDefendantDoc = onRemoveDefendantDoc,
+                        onAnalyzeDoc = onAnalyzeDoc,
+                        onTogglePlaintiffRecord = {
+                            runWithMicPermission(
+                                PendingMicAction.RECORD_PLAINTIFF,
+                                isAlreadyActive = state.activeRecordingTarget != null
+                            ) { onToggleRecordAudio(AudioTarget.PLAINTIFF) }
+                        },
+                        onPickPlaintiffAudioFile = { plaintiffAudioLauncher.launch("audio/*") },
+                        onToggleDefendantRecord = {
+                            runWithMicPermission(
+                                PendingMicAction.RECORD_DEFENDANT,
+                                isAlreadyActive = state.activeRecordingTarget != null
+                            ) { onToggleRecordAudio(AudioTarget.DEFENDANT) }
+                        },
+                        onPickDefendantAudioFile = { defendantAudioLauncher.launch("audio/*") },
                         onSummarizeArguments = onSummarizeArguments,
                         onSummarizedPlaintiffChange = onSummarizedPlaintiffChange,
                         onSummarizedDefendantChange = onSummarizedDefendantChange,
@@ -258,6 +415,7 @@ fun WorkspaceScreen(
                         refinements = refinements,
                         companionChats = companionChats,
                         archivedCount = archivedCount,
+                        liveVoiceState = liveVoiceState,
                         onDraftTextChange = onDraftTextChange,
                         onSaveDraftEdits = onSaveDraftEdits,
                         onExportActivePdf = onExportActivePdf,
@@ -268,6 +426,23 @@ fun WorkspaceScreen(
                         onCompanionInputChange = onCompanionInputChange,
                         onSendCompanion = onSendCompanion,
                         onClearCompanion = onClearCompanion,
+                        onToggleGoogleSearch = onToggleGoogleSearch,
+                        onToggleCompanionRecord = {
+                            runWithMicPermission(
+                                PendingMicAction.RECORD_COMPANION,
+                                isAlreadyActive = state.activeRecordingTarget != null
+                            ) { onToggleRecordAudio(AudioTarget.COMPANION) }
+                        },
+                        onPickCompanionAudioFile = { companionAudioLauncher.launch("audio/*") },
+                        onSelectLiveMode = onSelectLiveMode,
+                        onSelectTranslationPair = onSelectTranslationPair,
+                        onToggleLiveSession = {
+                            runWithMicPermission(
+                                PendingMicAction.LIVE_VOICE,
+                                isAlreadyActive = liveVoiceState.isActive || liveVoiceState.isConnecting
+                            ) { onToggleLiveSession() }
+                        },
+                        onClearLiveTranscripts = onClearLiveTranscripts,
                         onNotifyCopied = onNotifyCopied
                     )
                 }
@@ -372,6 +547,15 @@ private fun InputsAndPhotosColumn(
     onRemovePlaintiffPhoto: (Uri) -> Unit,
     onPickDefendantPhotos: () -> Unit,
     onRemoveDefendantPhoto: (Uri) -> Unit,
+    onPickPlaintiffDocs: () -> Unit,
+    onRemovePlaintiffDoc: (String) -> Unit,
+    onPickDefendantDocs: () -> Unit,
+    onRemoveDefendantDoc: (String) -> Unit,
+    onAnalyzeDoc: (AttachedDocAttachment, Boolean) -> Unit,
+    onTogglePlaintiffRecord: () -> Unit,
+    onPickPlaintiffAudioFile: () -> Unit,
+    onToggleDefendantRecord: () -> Unit,
+    onPickDefendantAudioFile: () -> Unit,
     onSummarizeArguments: () -> Unit,
     onSummarizedPlaintiffChange: (String) -> Unit,
     onSummarizedDefendantChange: (String) -> Unit,
@@ -512,33 +696,57 @@ private fun InputsAndPhotosColumn(
         }
     }
 
-    // 2. Plaintiff Claim Photos Uploader
-    PhotoEvidenceSectionCard(
-        title = "1. የከሳሽ / ይግባኝ ባይ ክስ ፎቶዎች",
-        subtitle = "Plaintiff / Appellant Claim Photos (Multi-Select)",
+    // 2. Plaintiff Claim Photos, Docs & Audio Uploader
+    EvidenceSectionCard(
+        title = "1. የከሳሽ / ይግባኝ ባይ ክስ (ፎቶ፣ ሰነድ እና ድምፅ)",
+        subtitle = "Plaintiff / Appellant Photos, PDF/Office Docs & Audio",
         accentColor = EmeraldTeal,
         photoUris = state.plaintiffPhotoUris,
+        attachedDocs = state.plaintiffDocs,
+        analyzingDocId = state.analyzingDocId,
+        isRecordingAudio = state.activeRecordingTarget == AudioTarget.PLAINTIFF,
+        isTranscribingAudio = state.transcribingTarget == AudioTarget.PLAINTIFF,
         notesValue = state.plaintiffNotes,
         notesPlaceholder = "አማራጭ የከሳሽ ክስ ማስታወሻ ወይም ማጠቃለያ...",
-        addButtonTag = "add_plaintiff_photos_button",
+        addPhotoTag = "add_plaintiff_photos_button",
+        addDocTag = "add_plaintiff_docs_button",
+        recordAudioTag = "record_plaintiff_audio_button",
+        pickAudioTag = "pick_plaintiff_audio_button",
         notesTag = "plaintiff_notes_input",
         onPickPhotos = onPickPlaintiffPhotos,
         onRemovePhoto = onRemovePlaintiffPhoto,
+        onPickDocs = onPickPlaintiffDocs,
+        onRemoveDoc = onRemovePlaintiffDoc,
+        onAnalyzeDoc = { doc -> onAnalyzeDoc(doc, true) },
+        onToggleRecordAudio = onTogglePlaintiffRecord,
+        onPickAudioFile = onPickPlaintiffAudioFile,
         onNotesChange = onPlaintiffNotesChange
     )
 
-    // 3. Defendant Defense Photos Uploader
-    PhotoEvidenceSectionCard(
-        title = "2. የተከሳሽ / መልስ ሰጪ መልስ/መከላከያ ፎቶዎች",
-        subtitle = "Defendant / Respondent Defense Photos (Multi-Select)",
+    // 3. Defendant Defense Photos, Docs & Audio Uploader
+    EvidenceSectionCard(
+        title = "2. የተከሳሽ / መልስ ሰጪ መልስ (ፎቶ፣ ሰነድ እና ድምፅ)",
+        subtitle = "Defendant / Respondent Photos, PDF/Office Docs & Audio",
         accentColor = RoyalSapphire,
         photoUris = state.defendantPhotoUris,
+        attachedDocs = state.defendantDocs,
+        analyzingDocId = state.analyzingDocId,
+        isRecordingAudio = state.activeRecordingTarget == AudioTarget.DEFENDANT,
+        isTranscribingAudio = state.transcribingTarget == AudioTarget.DEFENDANT,
         notesValue = state.defendantNotes,
         notesPlaceholder = "አማራጭ የተከሳሽ መልስ ወይም መቃወሚያ ማስታወሻ...",
-        addButtonTag = "add_defendant_photos_button",
+        addPhotoTag = "add_defendant_photos_button",
+        addDocTag = "add_defendant_docs_button",
+        recordAudioTag = "record_defendant_audio_button",
+        pickAudioTag = "pick_defendant_audio_button",
         notesTag = "defendant_notes_input",
         onPickPhotos = onPickDefendantPhotos,
         onRemovePhoto = onRemoveDefendantPhoto,
+        onPickDocs = onPickDefendantDocs,
+        onRemoveDoc = onRemoveDefendantDoc,
+        onAnalyzeDoc = { doc -> onAnalyzeDoc(doc, false) },
+        onToggleRecordAudio = onToggleDefendantRecord,
+        onPickAudioFile = onPickDefendantAudioFile,
         onNotesChange = onDefendantNotesChange
     )
 
@@ -810,114 +1018,12 @@ private fun InputsAndPhotosColumn(
 }
 
 @Composable
-private fun PhotoEvidenceSectionCard(
-    title: String,
-    subtitle: String,
-    accentColor: Color,
-    photoUris: List<Uri>,
-    notesValue: String,
-    notesPlaceholder: String,
-    addButtonTag: String,
-    notesTag: String,
-    onPickPhotos: () -> Unit,
-    onRemovePhoto: (Uri) -> Unit,
-    onNotesChange: (String) -> Unit
-) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, accentColor.copy(alpha = 0.4f), RoundedCornerShape(20.dp)),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = JudicialNavyCard)
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleSmall, color = accentColor, fontWeight = FontWeight.Bold)
-                    Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MutedSlate)
-                }
-                Button(
-                    onClick = onPickPhotos,
-                    modifier = Modifier.testTag(addButtonTag),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = accentColor.copy(alpha = 0.18f),
-                        contentColor = accentColor
-                    )
-                ) {
-                    Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("ፎቶዎች (${photoUris.size})", style = MaterialTheme.typography.labelMedium)
-                }
-            }
-
-            if (photoUris.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    photoUris.forEach { uri ->
-                        Box(
-                            modifier = Modifier
-                                .size(94.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, accentColor.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                        ) {
-                            AsyncImage(
-                                model = uri,
-                                contentDescription = "የመዝገብ ፎቶ",
-                                modifier = Modifier.size(94.dp),
-                                contentScale = ContentScale.Crop
-                            )
-                            IconButton(
-                                onClick = { onRemovePhoto(uri) },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(4.dp)
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(ObsidianMidnight.copy(alpha = 0.8f))
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "ፎቶ አስወግድ",
-                                    tint = CrimsonCoral,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = notesValue,
-                onValueChange = onNotesChange,
-                placeholder = { Text(notesPlaceholder, style = MaterialTheme.typography.bodySmall, color = MutedSlate) },
-                modifier = Modifier.fillMaxWidth().testTag(notesTag),
-                colors = judicialTextFieldColors(),
-                shape = RoundedCornerShape(12.dp),
-                minLines = 2,
-                maxLines = 4
-            )
-        }
-    }
-}
-
-@Composable
 private fun DraftViewerAndChatsColumn(
     state: WorkspaceState,
     refinements: List<ChatMessageItem>,
     companionChats: List<ChatMessageItem>,
     archivedCount: Int,
+    liveVoiceState: LiveVoiceState,
     onDraftTextChange: (String) -> Unit,
     onSaveDraftEdits: () -> Unit,
     onExportActivePdf: () -> Unit,
@@ -928,6 +1034,13 @@ private fun DraftViewerAndChatsColumn(
     onCompanionInputChange: (String) -> Unit,
     onSendCompanion: () -> Unit,
     onClearCompanion: () -> Unit,
+    onToggleGoogleSearch: (Boolean) -> Unit,
+    onToggleCompanionRecord: () -> Unit,
+    onPickCompanionAudioFile: () -> Unit,
+    onSelectLiveMode: (LiveVoiceMode) -> Unit,
+    onSelectTranslationPair: (TranslationPair) -> Unit,
+    onToggleLiveSession: () -> Unit,
+    onClearLiveTranscripts: () -> Unit,
     onNotifyCopied: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -1181,10 +1294,23 @@ private fun DraftViewerAndChatsColumn(
         inputText = state.companionInput,
         isResponding = state.isCompanionResponding,
         streamingText = state.companionStreamingText,
+        googleSearchEnabled = state.companionGoogleSearchEnabled,
+        streamingSources = state.companionStreamingSources,
+        messageSources = state.companionMessageSources,
+        isRecordingAudio = state.activeRecordingTarget == AudioTarget.COMPANION,
+        isTranscribingAudio = state.transcribingTarget == AudioTarget.COMPANION,
+        liveVoiceState = liveVoiceState,
         onToggleExpanded = onToggleCompanion,
         onInputChange = onCompanionInputChange,
         onSendMessage = onSendCompanion,
-        onClearChat = onClearCompanion
+        onClearChat = onClearCompanion,
+        onToggleGoogleSearch = onToggleGoogleSearch,
+        onToggleRecordAudio = onToggleCompanionRecord,
+        onPickAudioFile = onPickCompanionAudioFile,
+        onSelectLiveMode = onSelectLiveMode,
+        onSelectTranslationPair = onSelectTranslationPair,
+        onToggleLiveSession = onToggleLiveSession,
+        onClearLiveTranscripts = onClearLiveTranscripts
     )
 }
 

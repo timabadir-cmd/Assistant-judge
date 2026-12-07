@@ -62,6 +62,13 @@ enum class GeminiModelOption(
     val amharicLabel: String,
     val subtitle: String
 ) {
+    HYDROGEN_4(
+        modelId = "gemini-4-hydrogen",
+        restModelId = "gemini-4-hydrogen",
+        firebaseAiModelId = "gemini-4-hydrogen",
+        amharicLabel = "ዋና ፈጣን ሞዴል (Gemini 4 Hydrogen)",
+        subtitle = "gemini-4-hydrogen • ለሰነድ፣ ፎቶ፣ ድምፅ እና Google Search ፍለጋ (Default)"
+    ),
     FLASH_3_8(
         modelId = "gemini-3.8-flash",
         restModelId = "gemini-3.8-flash",
@@ -74,20 +81,35 @@ enum class GeminiModelOption(
         restModelId = "gemini-4-argon",
         firebaseAiModelId = "gemini-4-argon",
         amharicLabel = "ጥልቅ ትንተና (Gemini 4 Argon)",
-        subtitle = "gemini-4-argon / 3.8-flash • ለውስብስብ የሕግ ትርጓሜ እና ይግባኝ"
+        subtitle = "gemini-4-argon / 4-hydrogen • ለውስብስብ የሕግ ትርጓሜ እና ይግባኝ"
     );
 
     companion object {
         fun fromModelId(id: String?): GeminiModelOption =
             when {
-                id == null -> FLASH_3_8
+                id == null -> HYDROGEN_4
                 id.contains("pro", ignoreCase = true) || id.contains("argon", ignoreCase = true) -> PRO_4_ARGON
+                id.contains("3.8") || id.contains("2.5-flash") -> FLASH_3_8
                 else -> entries.firstOrNull {
                     it.modelId == id || it.restModelId == id || it.firebaseAiModelId == id
-                } ?: FLASH_3_8
+                } ?: HYDROGEN_4
             }
     }
 }
+
+data class GroundingSource(
+    val title: String,
+    val uri: String
+)
+
+data class AttachedDocAttachment(
+    val id: String,
+    val uriString: String,
+    val fileName: String,
+    val mimeType: String,
+    val extractedText: String? = null,
+    val isNativePdf: Boolean = false
+)
 
 enum class ChatRole {
     USER,

@@ -146,6 +146,18 @@ object MediaAndDocumentUtils {
                     else ExtractedFileResult.Unsupported(fileName, "ከDOCX ሰነድ ጽሑፍ ማውጣት አልተቻለም።")
                 }
 
+                lower.endsWith(".xlsx") || mime.contains("spreadsheetml") -> {
+                    val text = extractXlsxText(context, uri)
+                    if (text.isNotBlank()) ExtractedFileResult.TextExtracted(fileName, text)
+                    else ExtractedFileResult.Unsupported(fileName, "ከXLSX ሰነድ መረጃ ማውጣት አልተቻለም።")
+                }
+
+                lower.endsWith(".pptx") || mime.contains("presentationml") -> {
+                    val text = extractPptxText(context, uri)
+                    if (text.isNotBlank()) ExtractedFileResult.TextExtracted(fileName, text)
+                    else ExtractedFileResult.Unsupported(fileName, "ከPPTX ሰነድ ጽሑፍ ማውጣት አልተቻለም።")
+                }
+
                 lower.endsWith(".pdf") || mime == "application/pdf" -> {
                     val bitmaps = renderPdfPagesToBitmaps(context, uri, maxPages = 6)
                     if (bitmaps.isNotEmpty()) {
@@ -157,10 +169,50 @@ object MediaAndDocumentUtils {
 
                 else -> ExtractedFileResult.Unsupported(
                     fileName,
-                    "የሚደገፉት .txt፣ .docx እና .pdf ፋይሎች ብቻ ናቸው።"
+                    "የሚደገፉት .pdf፣ .docx፣ .xlsx፣ .pptx እና .txt ፋይሎች ብቻ ናቸው።"
                 )
             }
         }
+
+    suspend fun readUriBytesForMultimodal(
+        context: Context,
+        uri: Uri,
+        fallbackMimeType: String,
+        maxBytes: Int = 18 * 1024 * 1024
+    ): Pair<ByteArray, String>? = withContext(Dispatchers.IO) {
+        try {
+            val fileName = getDisplayFileName(context, uri).lowercase()
+            val resolvedMime = context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() }
+                ?: when {
+                    fileName.endsWith(".pdf") -> "application/pdf"
+                    fileName.endsWith(".mp3") -> "audio/mpeg"
+                    fileName.endsWith(".m4a") || fileName.endsWith(".mp4") -> "audio/mp4"
+                    fileName.endsWith(".wav") -> "audio/wav"
+                    fileName.endsWith(".aac") -> "audio/aac"
+                    fileName.endsWith(".ogg") || fileName.endsWith(".opus") -> "audio/ogg"
+                    fileName.endsWith(".webm") -> "audio/webm"
+                    else -> fallbackMimeType
+                }
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                val baos = ByteArrayOutputStream()
+                val buffer = ByteArray(16_384)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > maxBytes) {
+                        return@withContext null
+                    }
+                    baos.write(buffer, 0, read)
+                }
+                baos.toByteArray()
+            } ?: return@withContext null
+            if (bytes.isEmpty()) null else bytes to resolvedMime
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private fun extractDocxText(context: Context, uri: Uri): String {
         return try {
@@ -197,6 +249,138 @@ object MediaAndDocumentUtils {
                 }
             }
             sb.toString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun extractXlsxText(context: Context, uri: Uri): String {
+        return try {
+            val sharedStrings = mutableListOf<String>()
+            val sheets = sortedMapOf<String, String>()
+            context.contentResolver.openInputStream(uri)?.use { rawStream ->
+                ZipInputStream(rawStream).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val name = entry.name
+                        if (name == "xl/sharedStrings.xml") {
+                            val factory = XmlPullParserFactory.newInstance()
+                            val parser = factory.newPullParser()
+                            parser.setInput(zip, "UTF-8")
+                            var event = parser.eventType
+                            var inSi = false
+                            val current = StringBuilder()
+                            while (event != XmlPullParser.END_DOCUMENT) {
+                                when (event) {
+                                    XmlPullParser.START_TAG -> {
+                                        if (parser.name == "si") {
+                                            inSi = true
+                                            current.clear()
+                                        }
+                                    }
+                                    XmlPullParser.TEXT -> if (inSi) current.append(parser.text)
+                                    XmlPullParser.END_TAG -> {
+                                        if (parser.name == "si" && inSi) {
+                                            sharedStrings.add(current.toString())
+                                            inSi = false
+                                        }
+                                    }
+                                }
+                                event = parser.next()
+                            }
+                        } else if (name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml")) {
+                            val factory = XmlPullParserFactory.newInstance()
+                            val parser = factory.newPullParser()
+                            parser.setInput(zip, "UTF-8")
+                            var event = parser.eventType
+                            val sheetSb = StringBuilder()
+                            var cellType: String? = null
+                            var inValue = false
+                            while (event != XmlPullParser.END_DOCUMENT) {
+                                when (event) {
+                                    XmlPullParser.START_TAG -> {
+                                        when (parser.name) {
+                                            "row" -> if (sheetSb.isNotEmpty() && !sheetSb.endsWith("\n")) sheetSb.append("\n")
+                                            "c" -> cellType = parser.getAttributeValue(null, "t")
+                                            "v", "t" -> inValue = true
+                                        }
+                                    }
+                                    XmlPullParser.TEXT -> {
+                                        if (inValue) {
+                                            val rawVal = parser.text
+                                            val resolved = if (cellType == "s") {
+                                                rawVal.toIntOrNull()?.let { idx -> sharedStrings.getOrNull(idx) } ?: rawVal
+                                            } else {
+                                                rawVal
+                                            }
+                                            if (resolved.isNotBlank()) {
+                                                if (sheetSb.isNotEmpty() && !sheetSb.endsWith("\n")) sheetSb.append(" | ")
+                                                sheetSb.append(resolved.trim())
+                                            }
+                                        }
+                                    }
+                                    XmlPullParser.END_TAG -> {
+                                        if (parser.name == "v" || parser.name == "t") inValue = false
+                                    }
+                                }
+                                event = parser.next()
+                            }
+                            if (sheetSb.isNotBlank()) {
+                                sheets[name] = sheetSb.toString().trim()
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+            sheets.entries.joinToString("\n\n") { (name, content) ->
+                "[$name]\n$content"
+            }.trim()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun extractPptxText(context: Context, uri: Uri): String {
+        return try {
+            val slides = sortedMapOf<Int, String>()
+            context.contentResolver.openInputStream(uri)?.use { rawStream ->
+                ZipInputStream(rawStream).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val name = entry.name
+                        val match = Regex("""ppt/slides/slide(\d+)\.xml""").matchEntire(name)
+                        if (match != null) {
+                            val slideNum = match.groupValues[1].toIntOrNull() ?: 0
+                            val factory = XmlPullParserFactory.newInstance()
+                            val parser = factory.newPullParser()
+                            parser.setInput(zip, "UTF-8")
+                            var event = parser.eventType
+                            val slideSb = StringBuilder()
+                            while (event != XmlPullParser.END_DOCUMENT) {
+                                when (event) {
+                                    XmlPullParser.START_TAG -> {
+                                        if (parser.name == "a:p" || parser.name == "p") {
+                                            if (slideSb.isNotEmpty() && !slideSb.endsWith("\n")) slideSb.append("\n")
+                                        }
+                                    }
+                                    XmlPullParser.TEXT -> slideSb.append(parser.text)
+                                }
+                                event = parser.next()
+                            }
+                            if (slideSb.isNotBlank()) {
+                                slides[slideNum] = slideSb.toString().trim()
+                            }
+                        }
+                        zip.closeEntry()
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+            slides.entries.joinToString("\n\n") { (num, content) ->
+                "Slide $num:\n$content"
+            }.trim()
         } catch (_: Exception) {
             ""
         }

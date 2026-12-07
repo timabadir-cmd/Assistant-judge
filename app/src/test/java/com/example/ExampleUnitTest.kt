@@ -16,6 +16,8 @@ class ExampleUnitTest {
 
     @Test
     fun `model option maps legacy 2_5 ids cleanly to 3_x and 4_x`() {
+        assertEquals(GeminiModelOption.HYDROGEN_4, GeminiModelOption.fromModelId(null))
+        assertEquals(GeminiModelOption.HYDROGEN_4, GeminiModelOption.fromModelId("gemini-4-hydrogen"))
         assertEquals(GeminiModelOption.FLASH_3_8, GeminiModelOption.fromModelId("gemini-2.5-flash"))
         assertEquals(GeminiModelOption.PRO_4_ARGON, GeminiModelOption.fromModelId("gemini-2.5-pro"))
         assertEquals(GeminiModelOption.FLASH_3_8, GeminiModelOption.fromModelId("gemini-3.8-flash"))

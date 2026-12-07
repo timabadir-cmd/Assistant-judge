@@ -191,6 +191,7 @@ private fun AuthenticatedJudicialShell(
     val showSettings by viewModel.showSettingsModal.collectAsStateWithLifecycle()
     val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
     val lastConnectionStatus by viewModel.lastConnectionStatus.collectAsStateWithLifecycle()
+    val liveVoiceState by viewModel.liveVoiceState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val mainScrollState = rememberScrollState()
@@ -341,6 +342,7 @@ private fun AuthenticatedJudicialShell(
                             refinements = refinements,
                             companionChats = companionChats,
                             archivedCount = allCases.size,
+                            liveVoiceState = liveVoiceState,
                             onCaseNumberChange = viewModel::updateCaseNumber,
                             onDateChange = viewModel::updateEthiopianDate,
                             onCaseTypeChange = viewModel::updateCaseType,
@@ -352,6 +354,13 @@ private fun AuthenticatedJudicialShell(
                             onRemovePlaintiffPhoto = viewModel::removePlaintiffPhoto,
                             onAddDefendantPhotos = viewModel::addDefendantPhotos,
                             onRemoveDefendantPhoto = viewModel::removeDefendantPhoto,
+                            onAddPlaintiffDocs = viewModel::addPlaintiffDocuments,
+                            onRemovePlaintiffDoc = viewModel::removePlaintiffDocument,
+                            onAddDefendantDocs = viewModel::addDefendantDocuments,
+                            onRemoveDefendantDoc = viewModel::removeDefendantDocument,
+                            onAnalyzeDoc = viewModel::analyzeAttachedDocument,
+                            onToggleRecordAudio = viewModel::toggleAudioRecording,
+                            onTranscribeAudioUri = viewModel::transcribeSelectedAudioUri,
                             onSummarizeArguments = viewModel::summarizePleadings,
                             onSummarizedPlaintiffChange = viewModel::updateSummarizedPlaintiff,
                             onSummarizedDefendantChange = viewModel::updateSummarizedDefendant,
@@ -384,8 +393,16 @@ private fun AuthenticatedJudicialShell(
                             onCompanionInputChange = viewModel::updateCompanionInput,
                             onSendCompanion = viewModel::sendCompanionMessage,
                             onClearCompanion = viewModel::clearCompanionChat,
+                            onToggleGoogleSearch = viewModel::toggleCompanionGoogleSearch,
+                            onSelectLiveMode = viewModel::setLiveVoiceMode,
+                            onSelectTranslationPair = viewModel::setLiveTranslationPair,
+                            onToggleLiveSession = viewModel::toggleLiveVoiceSession,
+                            onClearLiveTranscripts = viewModel::clearLiveTranscripts,
                             onNotifyCopied = {
                                 scope.launch { snackbarHostState.showSnackbar("ረቂቁ ወደ Clipboard ተቀድቷል።") }
+                            },
+                            onShowMessage = { msg ->
+                                scope.launch { snackbarHostState.showSnackbar(msg) }
                             }
                         )
                     }

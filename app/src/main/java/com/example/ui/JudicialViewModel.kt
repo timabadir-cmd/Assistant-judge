@@ -6,18 +6,25 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiJudicialService
+import com.example.ai.LiveJudicialVoiceManager
+import com.example.ai.LiveVoiceMode
+import com.example.ai.LiveVoiceState
 import com.example.ai.StyleLearningEngine
+import com.example.ai.TranslationPair
 import com.example.data.local.JudicialPreferences
 import com.example.data.repository.JudicialRepository
+import com.example.model.AttachedDocAttachment
 import com.example.model.CaseType
 import com.example.model.ChatMessageItem
 import com.example.model.ChatRole
 import com.example.model.GeminiModelOption
+import com.example.model.GroundingSource
 import com.example.model.JudicialCase
 import com.example.model.MainMenu
 import com.example.model.QualityGrade
 import com.example.model.SourceKind
 import com.example.model.SyncStatus
+import com.example.util.AudioCaptureHelper
 import com.example.util.ExtractedFileResult
 import com.example.util.JudicialNotificationHelper
 import com.example.util.MediaAndDocumentUtils
@@ -47,6 +54,12 @@ sealed interface GenerationStatus {
     data class Error(val message: String) : GenerationStatus
 }
 
+enum class AudioTarget {
+    PLAINTIFF,
+    DEFENDANT,
+    COMPANION
+}
+
 data class WorkspaceState(
     val activeCaseId: String? = null,
     val caseNumber: String = "",
@@ -57,6 +70,11 @@ data class WorkspaceState(
     val defendantNotes: String = "",
     val plaintiffPhotoUris: List<Uri> = emptyList(),
     val defendantPhotoUris: List<Uri> = emptyList(),
+    val plaintiffDocs: List<AttachedDocAttachment> = emptyList(),
+    val defendantDocs: List<AttachedDocAttachment> = emptyList(),
+    val analyzingDocId: String? = null,
+    val activeRecordingTarget: AudioTarget? = null,
+    val transcribingTarget: AudioTarget? = null,
     val summarizedPlaintiffArgument: String = "",
     val summarizedDefendantArgument: String = "",
     val summarizedIssues: String = "",
@@ -72,6 +90,9 @@ data class WorkspaceState(
     val companionInput: String = "",
     val isCompanionResponding: Boolean = false,
     val companionStreamingText: String = "",
+    val companionStreamingSources: List<GroundingSource> = emptyList(),
+    val companionGoogleSearchEnabled: Boolean = false,
+    val companionMessageSources: Map<String, List<GroundingSource>> = emptyMap(),
     val showCompanionSheet: Boolean = false
 )
 
@@ -110,11 +131,15 @@ class JudicialViewModel(
     private val _isSyncingNow = MutableStateFlow(false)
     val isSyncingNow: StateFlow<Boolean> = _isSyncingNow.asStateFlow()
 
+    private val audioHelper = AudioCaptureHelper()
+    private val liveVoiceManager = LiveJudicialVoiceManager()
+    val liveVoiceState: StateFlow<LiveVoiceState> = liveVoiceManager.state
+
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents = _toastEvents.asSharedFlow()
 
     val selectedModel: StateFlow<GeminiModelOption> = prefs.selectedModel
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), GeminiModelOption.FLASH_3_8)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), GeminiModelOption.HYDROGEN_4)
 
     val userApiKey: StateFlow<String> = prefs.userApiKey
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), "")
@@ -400,16 +425,290 @@ class JudicialViewModel(
         _activeMenu.value = MainMenu.WORKSPACE
     }
 
+    fun addPlaintiffDocuments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val added = buildDocAttachments(uris)
+            if (added.isNotEmpty()) {
+                _workspace.update { cur ->
+                    val existingUris = cur.plaintiffDocs.map { it.uriString }.toSet()
+                    val filtered = added.filter { it.uriString !in existingUris }
+                    cur.copy(
+                        plaintiffDocs = cur.plaintiffDocs + filtered,
+                        isArgumentsApproved = false
+                    )
+                }
+                _toastEvents.tryEmit("${added.size} የከሳሽ ሰነድ(ዶች) ተያይዘዋል።")
+            }
+        }
+    }
+
+    fun removePlaintiffDocument(docId: String) {
+        _workspace.update {
+            it.copy(
+                plaintiffDocs = it.plaintiffDocs.filterNot { d -> d.id == docId },
+                isArgumentsApproved = false
+            )
+        }
+    }
+
+    fun addDefendantDocuments(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val added = buildDocAttachments(uris)
+            if (added.isNotEmpty()) {
+                _workspace.update { cur ->
+                    val existingUris = cur.defendantDocs.map { it.uriString }.toSet()
+                    val filtered = added.filter { it.uriString !in existingUris }
+                    cur.copy(
+                        defendantDocs = cur.defendantDocs + filtered,
+                        isArgumentsApproved = false
+                    )
+                }
+                _toastEvents.tryEmit("${added.size} የተከሳሽ ሰነድ(ዶች) ተያይዘዋል።")
+            }
+        }
+    }
+
+    fun removeDefendantDocument(docId: String) {
+        _workspace.update {
+            it.copy(
+                defendantDocs = it.defendantDocs.filterNot { d -> d.id == docId },
+                isArgumentsApproved = false
+            )
+        }
+    }
+
+    private suspend fun buildDocAttachments(uris: List<Uri>): List<AttachedDocAttachment> {
+        val result = mutableListOf<AttachedDocAttachment>()
+        for (uri in uris) {
+            val fileName = MediaAndDocumentUtils.getDisplayFileName(appContext, uri)
+            val mime = appContext.contentResolver.getType(uri).orEmpty()
+            val lower = fileName.lowercase()
+            when {
+                lower.endsWith(".pdf") || mime == "application/pdf" -> {
+                    result.add(
+                        AttachedDocAttachment(
+                            id = UUID.randomUUID().toString(),
+                            uriString = uri.toString(),
+                            fileName = fileName,
+                            mimeType = "application/pdf",
+                            isNativePdf = true
+                        )
+                    )
+                }
+                else -> {
+                    when (val extracted = MediaAndDocumentUtils.extractDocumentContent(appContext, uri)) {
+                        is ExtractedFileResult.TextExtracted -> {
+                            result.add(
+                                AttachedDocAttachment(
+                                    id = UUID.randomUUID().toString(),
+                                    uriString = uri.toString(),
+                                    fileName = extracted.fileName,
+                                    mimeType = mime.ifBlank { "text/plain" },
+                                    extractedText = extracted.text,
+                                    isNativePdf = false
+                                )
+                            )
+                        }
+                        is ExtractedFileResult.Unsupported -> {
+                            _toastEvents.tryEmit("${extracted.fileName}: ${extracted.reason}")
+                        }
+                        is ExtractedFileResult.PdfBitmapsForOcr -> {
+                            extracted.bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+                            result.add(
+                                AttachedDocAttachment(
+                                    id = UUID.randomUUID().toString(),
+                                    uriString = uri.toString(),
+                                    fileName = fileName,
+                                    mimeType = "application/pdf",
+                                    isNativePdf = true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun analyzeAttachedDocument(doc: AttachedDocAttachment, isPlaintiff: Boolean) {
+        if (_workspace.value.analyzingDocId != null) return
+        viewModelScope.launch {
+            _workspace.update { it.copy(analyzingDocId = doc.id) }
+            try {
+                val rawPair = if (doc.isNativePdf) {
+                    MediaAndDocumentUtils.readUriBytesForMultimodal(
+                        appContext,
+                        Uri.parse(doc.uriString),
+                        "application/pdf"
+                    )
+                } else null
+
+                if (doc.isNativePdf && rawPair == null && doc.extractedText.isNullOrBlank()) {
+                    _toastEvents.tryEmit("PDF ፋይሉ ከ18MB በላይ ስለሆነ ወይም ማንበብ ስላልተቻለ መጠኑን ይቀንሱ።")
+                    return@launch
+                }
+
+                val res = geminiService.analyzeDocument(
+                    option = selectedModel.value,
+                    userApiKey = userApiKey.value.trim(),
+                    fileName = doc.fileName,
+                    extractedText = doc.extractedText,
+                    rawBytes = rawPair?.first,
+                    mimeType = rawPair?.second ?: doc.mimeType
+                )
+                res.fold(
+                    onSuccess = { analysis ->
+                        _workspace.update { cur ->
+                            val header = "[የሰነድ ትንተና፦ ${doc.fileName}]\n$analysis"
+                            if (isPlaintiff) {
+                                val merged = listOf(cur.plaintiffNotes.trim(), header)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n\n")
+                                cur.copy(plaintiffNotes = merged, isArgumentsApproved = false)
+                            } else {
+                                val merged = listOf(cur.defendantNotes.trim(), header)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString("\n\n")
+                                cur.copy(defendantNotes = merged, isArgumentsApproved = false)
+                            }
+                        }
+                        _toastEvents.tryEmit("የ«${doc.fileName}» ሰነድ ትንተና ወደ ማስታወሻው ገብቷል።")
+                    },
+                    onFailure = { err ->
+                        _toastEvents.tryEmit(err.message ?: "ሰነዱን መተንተን አልተቻለም።")
+                    }
+                )
+            } finally {
+                _workspace.update { it.copy(analyzingDocId = null) }
+            }
+        }
+    }
+
+    fun toggleAudioRecording(target: AudioTarget) {
+        val currentTarget = _workspace.value.activeRecordingTarget
+        if (currentTarget != null) {
+            val recordedFile = audioHelper.stopRecording()
+            _workspace.update { it.copy(activeRecordingTarget = null) }
+            if (currentTarget == target && recordedFile != null) {
+                transcribeAudioBytesInternal(
+                    bytes = recordedFile.readBytes(),
+                    mimeType = "audio/mp4",
+                    target = target,
+                    cleanupFile = recordedFile
+                )
+            } else {
+                recordedFile?.delete()
+            }
+            return
+        }
+
+        val started = audioHelper.startRecording(appContext)
+        started.fold(
+            onSuccess = {
+                _workspace.update { it.copy(activeRecordingTarget = target) }
+                _toastEvents.tryEmit("የድምፅ ቀረጻ ተጀምሯል — ሲጨርሱ «አቁምና ጻፍ» ይጫኑ።")
+            },
+            onFailure = {
+                _toastEvents.tryEmit("ማይክሮፎን መክፈት አልተቻለም። እባክዎ የድምፅ ፈቃድ ይስጡ።")
+            }
+        )
+    }
+
+    fun transcribeSelectedAudioUri(uri: Uri, target: AudioTarget) {
+        if (_workspace.value.transcribingTarget != null) return
+        viewModelScope.launch {
+            _workspace.update { it.copy(transcribingTarget = target) }
+            val payload = MediaAndDocumentUtils.readUriBytesForMultimodal(
+                context = appContext,
+                uri = uri,
+                fallbackMimeType = "audio/mpeg"
+            )
+            if (payload == null) {
+                _workspace.update { it.copy(transcribingTarget = null) }
+                _toastEvents.tryEmit("የድምፅ ፋይሉን ማንበብ አልተቻለም (ወይም ከ18MB በላይ ነው)።")
+                return@launch
+            }
+            transcribeAudioBytesInternal(
+                bytes = payload.first,
+                mimeType = payload.second,
+                target = target,
+                cleanupFile = null
+            )
+        }
+    }
+
+    private fun transcribeAudioBytesInternal(
+        bytes: ByteArray,
+        mimeType: String,
+        target: AudioTarget,
+        cleanupFile: java.io.File?
+    ) {
+        viewModelScope.launch {
+            _workspace.update { it.copy(transcribingTarget = target) }
+            val label = when (target) {
+                AudioTarget.PLAINTIFF -> "የከሳሽ ክስ ድምፅ"
+                AudioTarget.DEFENDANT -> "የተከሳሽ መልስ ድምፅ"
+                AudioTarget.COMPANION -> "የዳኛ ኑህ የድምፅ መልዕክት"
+            }
+            try {
+                val res = geminiService.transcribeAudio(
+                    option = selectedModel.value,
+                    userApiKey = userApiKey.value.trim(),
+                    audioBytes = bytes,
+                    mimeType = mimeType,
+                    contextLabel = label
+                )
+                res.fold(
+                    onSuccess = { transcript ->
+                        _workspace.update { cur ->
+                            when (target) {
+                                AudioTarget.PLAINTIFF -> cur.copy(
+                                    plaintiffNotes = listOf(cur.plaintiffNotes.trim(), "[የድምፅ ጽሑፍ]\n$transcript")
+                                        .filter { it.isNotBlank() }
+                                        .joinToString("\n\n"),
+                                    isArgumentsApproved = false
+                                )
+                                AudioTarget.DEFENDANT -> cur.copy(
+                                    defendantNotes = listOf(cur.defendantNotes.trim(), "[የድምፅ ጽሑፍ]\n$transcript")
+                                        .filter { it.isNotBlank() }
+                                        .joinToString("\n\n"),
+                                    isArgumentsApproved = false
+                                )
+                                AudioTarget.COMPANION -> cur.copy(
+                                    companionInput = listOf(cur.companionInput.trim(), transcript)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" ")
+                                )
+                            }
+                        }
+                        _toastEvents.tryEmit("ድምፁ በተሳካ ሁኔታ ወደ ጽሑፍ ተቀይሯል።")
+                    },
+                    onFailure = { err ->
+                        _toastEvents.tryEmit(err.message ?: "ድምፁን ወደ ጽሑፍ መቀየር አልተቻለም።")
+                    }
+                )
+            } finally {
+                cleanupFile?.delete()
+                _workspace.update { it.copy(transcribingTarget = null) }
+            }
+        }
+    }
+
     fun summarizePleadings() {
         val state = _workspace.value
         if (state.isSummarizing) return
         if (state.plaintiffPhotoUris.isEmpty() &&
             state.defendantPhotoUris.isEmpty() &&
+            state.plaintiffDocs.isEmpty() &&
+            state.defendantDocs.isEmpty() &&
             state.plaintiffNotes.isBlank() &&
             state.defendantNotes.isBlank()
         ) {
             _workspace.update {
-                it.copy(generationStatus = GenerationStatus.Error("እባክዎ መጀመሪያ የከሳሽ ክስ እና የተከሳሽ መልስ ፎቶዎችን ወይም ጽሑፍ ያስገቡ።"))
+                it.copy(generationStatus = GenerationStatus.Error("እባክዎ መጀመሪያ የከሳሽ ክስ እና የተከሳሽ መልስ ፎቶዎችን፣ ሰነዶችን ወይም ጽሑፍ ያስገቡ።"))
             }
             return
         }
@@ -419,7 +718,7 @@ class JudicialViewModel(
                 it.copy(
                     isSummarizing = true,
                     isArgumentsApproved = false,
-                    generationStatus = GenerationStatus.Preparing("የክስ እና የመልስ ፎቶዎችን በማመቻቸት መከራከሪያዎችን እያጠቃለለ ነው...")
+                    generationStatus = GenerationStatus.Preparing("የክስ እና የመልስ ፎቶዎችንና ሰነዶችን በማመቻቸት መከራከሪያዎችን እያጠቃለለ ነው...")
                 )
             }
 
@@ -428,6 +727,18 @@ class JudicialViewModel(
             }
             val defendantBitmaps = state.defendantPhotoUris.mapNotNull {
                 MediaAndDocumentUtils.compressUriToOptimizedBitmap(appContext, it)
+            }
+            val plaintiffDocTexts = state.plaintiffDocs.mapNotNull { doc ->
+                doc.extractedText?.let { "[${doc.fileName}]\n$it" }
+            }
+            val defendantDocTexts = state.defendantDocs.mapNotNull { doc ->
+                doc.extractedText?.let { "[${doc.fileName}]\n$it" }
+            }
+            val plaintiffRawDocs = state.plaintiffDocs.filter { it.isNativePdf }.mapNotNull { doc ->
+                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, Uri.parse(doc.uriString), doc.mimeType)
+            }
+            val defendantRawDocs = state.defendantDocs.filter { it.isNativePdf }.mapNotNull { doc ->
+                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, Uri.parse(doc.uriString), doc.mimeType)
             }
 
             try {
@@ -441,7 +752,11 @@ class JudicialViewModel(
                     plaintiffNotes = state.plaintiffNotes.trim(),
                     defendantNotes = state.defendantNotes.trim(),
                     plaintiffBitmaps = plaintiffBitmaps,
-                    defendantBitmaps = defendantBitmaps
+                    defendantBitmaps = defendantBitmaps,
+                    plaintiffDocTexts = plaintiffDocTexts,
+                    defendantDocTexts = defendantDocTexts,
+                    plaintiffRawDocs = plaintiffRawDocs,
+                    defendantRawDocs = defendantRawDocs
                 )
                 res.fold(
                     onSuccess = { summary ->
@@ -758,13 +1073,49 @@ class JudicialViewModel(
         }
     }
 
-    // Companion Legal Chat (ወዳጄ እና ረዳት ዳኛዬ Gemini)
+    // Companion Legal Chat (ወዳጄ እና ረዳት ዳኛዬ Gemini) + Google Search Grounding + Live Voice
     fun toggleCompanionSheet(show: Boolean) {
         _workspace.update { it.copy(showCompanionSheet = show) }
     }
 
     fun updateCompanionInput(text: String) {
         _workspace.update { it.copy(companionInput = text) }
+    }
+
+    fun toggleCompanionGoogleSearch(enabled: Boolean) {
+        _workspace.update { it.copy(companionGoogleSearchEnabled = enabled) }
+    }
+
+    fun setLiveVoiceMode(mode: LiveVoiceMode) {
+        liveVoiceManager.setMode(mode)
+    }
+
+    fun setLiveTranslationPair(pair: TranslationPair) {
+        liveVoiceManager.setTranslationPair(pair)
+    }
+
+    fun toggleLiveVoiceSession() {
+        val current = liveVoiceManager.state.value
+        if (current.isActive || current.isConnecting) {
+            liveVoiceManager.stopSession(viewModelScope)
+            return
+        }
+        val st = _workspace.value
+        val ctx = buildString {
+            if (st.caseNumber.isNotBlank()) append("የመ/ቁ ${st.caseNumber} ")
+            append("(${st.caseType.amharicLabel})፣ ዳኞች፦ ${st.judges}")
+            if (st.summarizedPlaintiffArgument.isNotBlank()) {
+                append("። ከሳሽ፦ ${st.summarizedPlaintiffArgument.take(300)}")
+            }
+            if (st.summarizedDefendantArgument.isNotBlank()) {
+                append("። ተከሳሽ፦ ${st.summarizedDefendantArgument.take(300)}")
+            }
+        }
+        liveVoiceManager.startSession(viewModelScope, ctx)
+    }
+
+    fun clearLiveTranscripts() {
+        liveVoiceManager.clearTranscripts()
     }
 
     fun sendCompanionMessage() {
@@ -777,7 +1128,8 @@ class JudicialViewModel(
                 it.copy(
                     companionInput = "",
                     isCompanionResponding = true,
-                    companionStreamingText = ""
+                    companionStreamingText = "",
+                    companionStreamingSources = emptyList()
                 )
             }
             val refId = state.activeCaseId
@@ -789,16 +1141,31 @@ class JudicialViewModel(
 
             try {
                 var fullReply = ""
+                var latestSources = emptyList<GroundingSource>()
                 geminiService.companionChatStream(
                     option = selectedModel.value,
                     userApiKey = userApiKey.value.trim(),
                     userMessage = msg,
                     recentHistory = history,
                     archivedCases = storedCases,
-                    activeCase = activeCase
+                    activeCase = activeCase,
+                    enableGoogleSearch = state.companionGoogleSearchEnabled
                 ).collect { chunk ->
-                    fullReply = chunk
-                    _workspace.update { it.copy(companionStreamingText = chunk) }
+                    fullReply = chunk.text
+                    latestSources = chunk.sources
+                    _workspace.update {
+                        it.copy(
+                            companionStreamingText = chunk.text,
+                            companionStreamingSources = chunk.sources
+                        )
+                    }
+                }
+                if (latestSources.isNotEmpty() && fullReply.isNotBlank()) {
+                    _workspace.update { cur ->
+                        cur.copy(
+                            companionMessageSources = cur.companionMessageSources + (fullReply.trim() to latestSources)
+                        )
+                    }
                 }
                 repository.addCompanionMessageOfflineFirst(currentUserId, ChatRole.MODEL, fullReply, refId)
             } catch (e: CancellationException) {
@@ -808,7 +1175,13 @@ class JudicialViewModel(
                 repository.addCompanionMessageOfflineFirst(currentUserId, ChatRole.MODEL, errMsg, refId)
                 _toastEvents.tryEmit(errMsg)
             } finally {
-                _workspace.update { it.copy(isCompanionResponding = false, companionStreamingText = "") }
+                _workspace.update {
+                    it.copy(
+                        isCompanionResponding = false,
+                        companionStreamingText = "",
+                        companionStreamingSources = emptyList()
+                    )
+                }
             }
         }
     }
@@ -816,6 +1189,7 @@ class JudicialViewModel(
     fun clearCompanionChat() {
         viewModelScope.launch {
             repository.clearCompanionHistory(currentUserId)
+            _workspace.update { it.copy(companionMessageSources = emptyMap()) }
             _toastEvents.tryEmit("የውይይት ታሪክ ጸድቷል።")
         }
     }
@@ -979,5 +1353,11 @@ class JudicialViewModel(
                 }
             )
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        audioHelper.cancelRecording()
+        liveVoiceManager.stopBlockingOnClear()
     }
 }
