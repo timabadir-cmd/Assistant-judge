@@ -87,6 +87,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.SavedGoogleAccount
+import com.example.data.repository.FirebaseCloudStatus
 import com.example.model.GeminiModelOption
 import com.example.model.MainMenu
 import com.example.ui.theme.CrimsonCoral
@@ -124,6 +125,7 @@ fun ScrollableTopJudicialHeader(
     pendingSyncCount: Int,
     lastSyncError: String?,
     isSyncing: Boolean,
+    cloudStatus: FirebaseCloudStatus,
     learnedCount: Int,
     hasNotificationPermission: Boolean,
     biometricLockEnabled: Boolean,
@@ -134,6 +136,7 @@ fun ScrollableTopJudicialHeader(
     onSelectMenu: (MainMenu) -> Unit,
     onSaveAndTestApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
+    onTestConnection: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onSyncNow: () -> Unit,
@@ -147,7 +150,9 @@ fun ScrollableTopJudicialHeader(
         mutableStateOf(
             lastConnectionStatus.contains("429") ||
                 lastConnectionStatus.contains("404") ||
-                lastConnectionStatus.contains("ስህተት")
+                lastConnectionStatus.contains("403") ||
+                lastConnectionStatus.contains("ስህተት") ||
+                lastConnectionStatus.contains("አልተቻለም")
         )
     }
     var draftApiKey by remember(userApiKey) { mutableStateOf(userApiKey) }
@@ -157,7 +162,9 @@ fun ScrollableTopJudicialHeader(
     LaunchedEffect(userApiKey, lastConnectionStatus) {
         val hasError = lastConnectionStatus.contains("429") ||
             lastConnectionStatus.contains("404") ||
-            lastConnectionStatus.contains("ስህተት")
+            lastConnectionStatus.contains("403") ||
+            lastConnectionStatus.contains("ስህተት") ||
+            lastConnectionStatus.contains("አልተቻለም")
         if (hasError) {
             apiBarExpanded = true
         } else if (!hasUserToggledApiBar) {
@@ -306,39 +313,49 @@ fun ScrollableTopJudicialHeader(
                         Icon(Icons.Rounded.ExpandMore, contentDescription = "መለያ ቀይር", tint = ImperialGold, modifier = Modifier.size(16.dp))
                     }
 
-                    // Sync Status Indicator Pill
+                    // Firebase Cloud Sync Status Indicator Pill
                     val (syncBg, syncTint, syncIcon, syncText) = when {
                         isSyncing -> Quad(
                             RoyalSapphireContainer,
                             RoyalSapphire,
                             Icons.Rounded.CloudSync,
-                            "በማመሳሰል ላይ..."
+                            "Firebase Cloud • በማመሳሰል ላይ..."
                         )
                         !lastSyncError.isNullOrBlank() -> Quad(
                             WarmAmberContainer,
                             CrimsonCoral,
                             Icons.Rounded.ErrorOutline,
-                            if (pendingSyncCount > 0) "የSync ስህተት ($pendingSyncCount በመጠባበቅ)"
-                            else "የSync ስህተት — ለመሞከር ይጫኑ"
+                            if (pendingSyncCount > 0) "Firebase Cloud • ስህተት ($pendingSyncCount)"
+                            else "Firebase Cloud • ዳግም ሞክር"
                         )
                         !isOnline -> Quad(
                             WarmAmberContainer,
                             WarmAmber,
                             Icons.Rounded.CloudOff,
-                            if (pendingSyncCount > 0) "ከመስመር ውጭ ($pendingSyncCount በመጠባበቅ ላይ)"
-                            else "ከመስመር ውጭ (Offline-First)"
+                            if (pendingSyncCount > 0) "ከመስመር ውጭ ($pendingSyncCount በመጠባበቅ)"
+                            else "ከመስመር ውጭ (Local)"
                         )
                         pendingSyncCount > 0 -> Quad(
                             WarmAmberContainer,
                             WarmAmber,
                             Icons.Rounded.CloudSync,
-                            "ለመመሳሰል በመጠባበቅ ላይ ($pendingSyncCount)"
+                            "Firebase Cloud • በመጠባበቅ ($pendingSyncCount)"
+                        )
+                        cloudStatus.isConnected -> Quad(
+                            EmeraldTealContainer,
+                            EmeraldTeal,
+                            Icons.Rounded.CloudDone,
+                            if (cloudStatus.cloudCasesCount > 0) {
+                                "Firebase Cloud • ተመሳስሏል (${cloudStatus.cloudCasesCount})"
+                            } else {
+                                "Firebase Cloud • ተመሳስሏል"
+                            }
                         )
                         else -> Quad(
                             EmeraldTealContainer,
                             EmeraldTeal,
                             Icons.Rounded.CloudDone,
-                            "ተመሳስሏል (Synced)"
+                            "Firebase Cloud • ዝግጁ"
                         )
                     }
 
@@ -495,7 +512,7 @@ fun ScrollableTopJudicialHeader(
                     }
 
                     Text(
-                        text = "Firebase AI Logic (App Check) ያለ API Key በነጻ ይሰራል። የግል Key ከ429 ገደብ ካጋጠመዎት 'API Key አጽዳ' በመጫን ወደ ነጻው Firebase AI መመለስ ወይም አዲስ Key ማስገባት ይችላሉ።",
+                        text = "በAI Studio Emulator / Play Store ውስጥ ያለ API Key በነጻ Firebase AI ይሰራል። በስልክ ላይ Debug APK ከጫኑ ነጻውን የግል Gemini API Key ከaistudio.google.com/apikey ወስደው እዚህ Paste ያድርጉ።",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedSlate
                     )
@@ -592,6 +609,16 @@ fun ScrollableTopJudicialHeader(
                             }
                         }
 
+                        OutlinedButton(
+                            onClick = onTestConnection,
+                            enabled = !isTestingConnection,
+                            modifier = Modifier.testTag("quick_test_connection_button")
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = EmeraldTeal, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("ግንኙነት ሞክር", color = EmeraldTeal, style = MaterialTheme.typography.labelMedium)
+                        }
+
                         if (userApiKey.isNotBlank() || draftApiKey.isNotBlank()) {
                             IconButton(
                                 onClick = {
@@ -630,7 +657,7 @@ fun ScrollableTopJudicialHeader(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "የFirestore Sync ማስታወሻ፦ $lastSyncError",
+                        text = "የFirebase Cloud Firestore ማስታወሻ፦ $lastSyncError",
                         style = MaterialTheme.typography.bodySmall,
                         color = CrimsonCoral,
                         modifier = Modifier.weight(1f)
@@ -938,11 +965,17 @@ fun ConnectionAndModelSettingsDialog(
     biometricLockEnabled: Boolean,
     lastConnectionStatus: String,
     isTestingConnection: Boolean,
+    cloudStatus: FirebaseCloudStatus,
+    pendingSyncCount: Int,
+    isSyncing: Boolean,
+    currentUserEmail: String,
+    currentUserUid: String,
     onSelectModel: (GeminiModelOption) -> Unit,
     onSaveAndTestApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
     onTestConnection: () -> Unit,
+    onVerifyCloudSync: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -960,7 +993,7 @@ fun ConnectionAndModelSettingsDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = EmeraldTeal)
-                Text("የGemini AI እና ደህንነት ቅንብሮች", style = MaterialTheme.typography.titleMedium)
+                Text("Firebase Cloud፣ AI እና ደህንነት", style = MaterialTheme.typography.titleMedium)
             }
         },
         text = {
@@ -971,6 +1004,86 @@ fun ConnectionAndModelSettingsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Dedicated Firebase Cloud (Firestore) Status & Sync Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = JudicialNavyDeep),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.border(
+                        1.dp,
+                        if (cloudStatus.isConnected) EmeraldTeal.copy(alpha = 0.45f) else ImperialGold.copy(alpha = 0.45f),
+                        RoundedCornerShape(14.dp)
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (cloudStatus.isConnected) Icons.Rounded.CloudDone else Icons.Rounded.CloudSync,
+                                contentDescription = null,
+                                tint = if (cloudStatus.isConnected) EmeraldTeal else ImperialGold,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Firebase Cloud (Cloud Firestore)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (cloudStatus.isConnected) EmeraldTeal else ImperialGold,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = if (cloudStatus.isConnected) {
+                                "ሁኔታ፦ ተገናኝቷል • የሰርቨር ፍጥነት ${cloudStatus.latencyMs}ms"
+                            } else if (!cloudStatus.errorMessage.isNullOrBlank()) {
+                                "ሁኔታ፦ ${cloudStatus.errorMessage}"
+                            } else {
+                                "ሁኔታ፦ Cloud Firestore ዝግጁ ነው — ለማረጋገጥ ከታች ይጫኑ"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (cloudStatus.isConnected) EmeraldTeal else WarmAmber
+                        )
+                        Text(
+                            text = "መለያ፦ ${currentUserEmail.ifBlank { currentUserUid.take(16) }} • DB: ${cloudStatus.databaseId.ifBlank { "default" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedSlate
+                        )
+                        Text(
+                            text = "በFirebase Cloud የተቀመጡ፦ ${cloudStatus.cloudCasesCount} መዝገቦች • ${cloudStatus.cloudChatsCount} ውይይቶች (በመጠባበቅ፦ $pendingSyncCount)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = IvoryParchment
+                        )
+                        Button(
+                            onClick = onVerifyCloudSync,
+                            enabled = !isSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("verify_firebase_cloud_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = RoyalSapphire,
+                                contentColor = IvoryParchment
+                            )
+                        ) {
+                            if (isSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = IvoryParchment,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Firebase Cloud በማመሳሰል ላይ...")
+                            } else {
+                                Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Firebase Cloud ፈትሽ እና አመሳስል", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
                 Card(
                     colors = CardDefaults.cardColors(containerColor = JudicialNavyDeep),
                     shape = RoundedCornerShape(14.dp)
@@ -980,7 +1093,7 @@ fun ConnectionAndModelSettingsDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "የግል Gemini API Key (429 ችግርን ለመፍታት)",
+                            text = "የግል Gemini API Key (403 / 429 ችግርን ለመፍታት)",
                             style = MaterialTheme.typography.labelLarge,
                             color = EmeraldTeal
                         )

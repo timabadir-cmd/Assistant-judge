@@ -21,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
+import com.example.data.repository.FirebaseCloudStatus
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -91,6 +94,10 @@ fun ArchivesScreen(
     archivesState: ArchivesState,
     filteredCases: List<JudicialCase>,
     learnedStyleCount: Int,
+    cloudStatus: FirebaseCloudStatus,
+    pendingSyncCount: Int,
+    isSyncing: Boolean,
+    onSyncCloudNow: () -> Unit,
     onSearchChange: (String) -> Unit,
     onFilterTypeChange: (CaseType?) -> Unit,
     onDefaultImportTypeChange: (CaseType) -> Unit,
@@ -151,6 +158,62 @@ fun ArchivesScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedSlate
                     )
+                }
+            }
+        }
+
+        // 1b. Firebase Cloud Firestore Archive Backup & Sync Card
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(
+                    1.dp,
+                    if (cloudStatus.isConnected) EmeraldTeal.copy(alpha = 0.45f) else RoyalSapphire.copy(alpha = 0.45f),
+                    RoundedCornerShape(18.dp)
+                ),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = JudicialNavyDeep)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (cloudStatus.isConnected) Icons.Rounded.CloudDone else Icons.Rounded.CloudSync,
+                    contentDescription = null,
+                    tint = if (cloudStatus.isConnected) EmeraldTeal else ImperialGold,
+                    modifier = Modifier.size(24.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Firebase Cloud Firestore (የደመና ማህደር)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (cloudStatus.isConnected) EmeraldTeal else ImperialGold,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (cloudStatus.isConnected) {
+                            "${cloudStatus.cloudCasesCount} መዝገቦች በCloud ተመሳስለዋል • በመጠባበቅ፦ $pendingSyncCount"
+                        } else {
+                            "ለማረጋገጥ 'አመሳስል' ይጫኑ • በመጠባበቅ፦ $pendingSyncCount"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedSlate
+                    )
+                }
+                OutlinedButton(
+                    onClick = onSyncCloudNow,
+                    enabled = !isSyncing,
+                    modifier = Modifier.testTag("archives_sync_cloud_button")
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = EmeraldTeal)
+                    } else {
+                        Text("አመሳስል", color = EmeraldTeal, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.example.R
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.handleFirestoreError
 import com.example.data.local.JudicialDao
@@ -18,7 +19,6 @@ import com.example.model.CompanionMessageDoc
 import com.example.model.JudicialCase
 import com.example.model.JudicialCaseDoc
 import com.example.model.QualityGrade
-import com.example.model.RefinementMessageDoc
 import com.example.model.SyncStatus
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -28,6 +28,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
@@ -38,6 +39,16 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+
+data class FirebaseCloudStatus(
+    val isConnected: Boolean = false,
+    val databaseId: String = "",
+    val cloudCasesCount: Int = 0,
+    val cloudChatsCount: Int = 0,
+    val lastVerifiedMillis: Long = 0L,
+    val latencyMs: Long = 0L,
+    val errorMessage: String? = null
+)
 
 class JudicialRepository(
     private val dao: JudicialDao,
@@ -356,6 +367,107 @@ class JudicialRepository(
         }
     }
 
+    suspend fun verifyAndSyncWithCloud(uid: String): Result<FirebaseCloudStatus> {
+        val start = System.currentTimeMillis()
+        val dbId = runCatching { appContext.getString(R.string.firestore_database_id) }.getOrDefault("")
+        return try {
+            val currentUid = requireUserId()
+            check(currentUid == uid) { "Signed-in user mismatch." }
+
+            // 1. Push any queued offline writes to Cloud Firestore first
+            val pushRes = syncAllPending(uid)
+            if (pushRes.isFailure) {
+                val err = pushRes.exceptionOrNull() ?: IllegalStateException("Pending sync failed")
+                return Result.failure(err)
+            }
+
+            // 2. Fetch directly from Firestore server to prove live Firebase Cloud connectivity & pull remote updates
+            val casesSnap = db.collection("users").document(uid).collection("cases")
+                .orderBy("updatedAt", Query.Direction.DESCENDING)
+                .get(Source.SERVER)
+                .await()
+
+            val remoteDocs = casesSnap.toObjects(
+                JudicialCaseDoc::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            val existingLocal = dao.getAllCasesOnce(uid).associateBy { it.id }
+            val mergedCases = remoteDocs.mapNotNull { doc ->
+                if (doc.id.isBlank()) return@mapNotNull null
+                val local = existingLocal[doc.id]
+                if (local != null && local.syncStatus == SyncStatus.PENDING_SYNC.name) {
+                    local
+                } else {
+                    LocalCaseEntity(
+                        id = doc.id,
+                        userId = uid,
+                        caseNumber = doc.caseNumber,
+                        ethiopianDate = doc.ethiopianDate,
+                        caseType = doc.caseType,
+                        judges = doc.judges,
+                        plaintiffSummary = doc.plaintiffSummary.orEmpty(),
+                        defendantSummary = doc.defendantSummary.orEmpty(),
+                        draftContent = doc.draftContent,
+                        qualityGrade = doc.qualityGrade,
+                        sourceKind = doc.sourceKind,
+                        fileName = doc.fileName,
+                        keywordsJoined = doc.keywords.joinToString("||"),
+                        syncStatus = SyncStatus.SYNCED.name,
+                        createdAtMillis = doc.createdAt?.toDate()?.time ?: local?.createdAtMillis ?: System.currentTimeMillis(),
+                        updatedAtMillis = doc.updatedAt?.toDate()?.time ?: local?.updatedAtMillis ?: System.currentTimeMillis()
+                    )
+                }
+            }
+            if (mergedCases.isNotEmpty()) {
+                dao.upsertCases(mergedCases)
+            }
+
+            val chatsSnap = db.collection("users").document(uid).collection("companionChats")
+                .orderBy("createdAt", Query.Direction.ASCENDING)
+                .get(Source.SERVER)
+                .await()
+
+            val chatDocs = chatsSnap.toObjects(
+                CompanionMessageDoc::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )
+            val chatEntities = chatDocs.mapNotNull { doc ->
+                if (doc.id.isBlank()) return@mapNotNull null
+                LocalCompanionChatEntity(
+                    id = doc.id,
+                    userId = uid,
+                    role = ChatRole.fromRaw(doc.role).name,
+                    messageText = doc.messageText,
+                    referencedCaseId = doc.referencedCaseId,
+                    syncStatus = SyncStatus.SYNCED.name,
+                    createdAtMillis = doc.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                )
+            }
+            if (chatEntities.isNotEmpty()) {
+                dao.upsertCompanionMessages(chatEntities)
+            }
+
+            val now = System.currentTimeMillis()
+            prefs.setLastSyncMillis(now)
+            Result.success(
+                FirebaseCloudStatus(
+                    isConnected = true,
+                    databaseId = dbId,
+                    cloudCasesCount = remoteDocs.size,
+                    cloudChatsCount = chatDocs.size,
+                    lastVerifiedMillis = now,
+                    latencyMs = (now - start).coerceAtLeast(1L),
+                    errorMessage = null
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "users/$uid/cases")
+            Result.failure(e)
+        }
+    }
+
     private suspend fun syncSingleCaseToFirestore(judicialCase: JudicialCase): Result<JudicialCase> {
         val uid = judicialCase.userId
         var docPath = "users/$uid/cases/${judicialCase.id}"
@@ -385,7 +497,15 @@ class JudicialRepository(
 
             val existingSnap = docRef.get().await()
             if (existingSnap.exists()) {
-                docRef.update(docModel.toUpdateMap()).await()
+                try {
+                    docRef.update(docModel.toUpdateMap()).await()
+                } catch (updateErr: FirebaseFirestoreException) {
+                    if (updateErr.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                        docRef.set(docModel.toCreateMap(uid)).await()
+                    } else {
+                        throw updateErr
+                    }
+                }
             } else {
                 docRef.set(docModel.toCreateMap(uid)).await()
             }

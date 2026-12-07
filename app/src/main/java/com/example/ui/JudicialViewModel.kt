@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.ai.GeminiJudicialService
 import com.example.ai.LiveJudicialVoiceManager
 import com.example.ai.LiveVoiceMode
@@ -14,6 +15,7 @@ import com.example.ai.StyleLearningEngine
 import com.example.ai.TranslationPair
 import com.example.data.local.JudicialPreferences
 import com.example.data.local.SavedGoogleAccount
+import com.example.data.repository.FirebaseCloudStatus
 import com.example.data.repository.JudicialRepository
 import com.example.model.AttachedDocAttachment
 import com.example.model.CaseType
@@ -136,6 +138,13 @@ class JudicialViewModel(
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
 
+    private val _cloudStatus = MutableStateFlow(
+        FirebaseCloudStatus(
+            databaseId = runCatching { appContext.getString(R.string.firestore_database_id) }.getOrDefault("")
+        )
+    )
+    val cloudStatus: StateFlow<FirebaseCloudStatus> = _cloudStatus.asStateFlow()
+
     private val audioHelper = AudioCaptureHelper()
     private val liveVoiceManager = LiveJudicialVoiceManager()
     val liveVoiceState: StateFlow<LiveVoiceState> = liveVoiceManager.state
@@ -217,7 +226,9 @@ class JudicialViewModel(
                 res.fold(
                     onSuccess = { _lastSyncError.value = null },
                     onFailure = { err ->
-                        _lastSyncError.value = err.localizedMessage ?: err.message ?: "የCloud ማመሳሰል ስህተት"
+                        val msg = err.localizedMessage ?: err.message ?: "የCloud ማመሳሰል ስህተት"
+                        _lastSyncError.value = msg
+                        _cloudStatus.update { it.copy(isConnected = false, errorMessage = msg) }
                     }
                 )
             }
@@ -233,6 +244,8 @@ class JudicialViewModel(
             isOnline.collectLatest { online ->
                 if (online) {
                     syncPendingNow(silent = true)
+                } else {
+                    _cloudStatus.update { it.copy(isConnected = false) }
                 }
             }
         }
@@ -260,7 +273,7 @@ class JudicialViewModel(
     }
 
     fun saveAndTestApiKey(rawKey: String) {
-        val cleaned = rawKey.trim()
+        val cleaned = GeminiJudicialService.sanitizeApiKey(rawKey)
         viewModelScope.launch {
             prefs.setUserApiKey(cleaned)
             if (cleaned.isEmpty()) {
@@ -292,7 +305,7 @@ class JudicialViewModel(
         if (_isTestingConnection.value) return
         _isTestingConnection.value = true
         val model = selectedModel.value
-        val activeKey = (overrideKey ?: userApiKey.value).trim()
+        val activeKey = GeminiJudicialService.sanitizeApiKey(overrideKey ?: userApiKey.value)
         val result = geminiService.testConnection(model, activeKey)
         result.fold(
             onSuccess = { outcome ->
@@ -313,21 +326,23 @@ class JudicialViewModel(
         if (_isSyncingNow.value) return
         viewModelScope.launch {
             _isSyncingNow.value = true
-            val res = repository.syncAllPending(currentUserId)
+            val res = repository.verifyAndSyncWithCloud(currentUserId)
             res.fold(
-                onSuccess = { count ->
+                onSuccess = { status ->
                     _lastSyncError.value = null
+                    _cloudStatus.value = status
                     if (!silent) {
-                        val msg = if (count > 0) "$count መዝገቦች ወደ Cloud ተመሳስለዋል።"
-                        else "ሁሉም መዝገቦች ቀድሞውኑ ተመሳስለዋል።"
-                        _toastEvents.tryEmit(msg)
+                        _toastEvents.tryEmit(
+                            "Firebase Cloud ተረጋግጧል • ${status.cloudCasesCount} መዝገቦች እና ${status.cloudChatsCount} ውይይቶች ተመሳስለዋል (${status.latencyMs}ms)"
+                        )
                     }
                 },
                 onFailure = { err ->
-                    val errText = err.localizedMessage ?: err.message ?: "የCloud ማመሳሰል አልተሳካም"
+                    val errText = err.localizedMessage ?: err.message ?: "የFirebase Cloud ማመሳሰል አልተሳካም"
                     _lastSyncError.value = errText
+                    _cloudStatus.update { it.copy(isConnected = false, errorMessage = errText) }
                     if (!silent) {
-                        _toastEvents.tryEmit("ማመሳሰል አልተቻለም፦ $errText")
+                        _toastEvents.tryEmit("Firebase Cloud ማመሳሰል አልተቻለም፦ $errText")
                     }
                 }
             )
@@ -1164,9 +1179,10 @@ class JudicialViewModel(
             try {
                 var fullReply = ""
                 var latestSources = emptyList<GroundingSource>()
+                val sanitizedKey = GeminiJudicialService.sanitizeApiKey(userApiKey.value)
                 geminiService.companionChatStream(
                     option = selectedModel.value,
-                    userApiKey = userApiKey.value.trim(),
+                    userApiKey = sanitizedKey,
                     userMessage = msg,
                     recentHistory = history,
                     archivedCases = storedCases,
@@ -1190,7 +1206,12 @@ class JudicialViewModel(
                     }
                 }
                 repository.addCompanionMessageOfflineFirst(currentUserId, ChatRole.MODEL, fullReply, refId)
-                prefs.setLastConnectionStatus("ተገናኝቷል (${selectedModel.value.firebaseAiModelId})")
+                val sourceLabel = if (sanitizedKey.isNotEmpty()) {
+                    "Personal API Key"
+                } else {
+                    "Firebase AI • ${selectedModel.value.firebaseAiModelId}"
+                }
+                prefs.setLastConnectionStatus("ተገናኝቷል ($sourceLabel)")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

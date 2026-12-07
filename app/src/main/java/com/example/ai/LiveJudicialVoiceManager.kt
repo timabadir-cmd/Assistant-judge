@@ -5,7 +5,6 @@ import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
-import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.LiveAudioConversationConfig
 import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
@@ -132,7 +131,7 @@ class LiveJudicialVoiceManager {
                 var lastErr: Exception? = null
                 for (modelName in liveModels) {
                     try {
-                        val liveModel = Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
+                        val liveModel = Firebase.ai.liveModel(
                             modelName = modelName,
                             generationConfig = liveConfig,
                             systemInstruction = systemContent
@@ -202,11 +201,20 @@ class LiveJudicialVoiceManager {
                 Log.e(TAG, "Live Voice session error", e)
                 runCatching { activeSession?.close() }
                 activeSession = null
+                val raw = (e.message ?: e.localizedMessage ?: "").lowercase()
+                val friendlyErr = when {
+                    raw.contains("app check") || raw.contains("appcheck") || raw.contains("403") ->
+                        "የቀጥታ ድምፅ (Live Voice) የFirebase App Check (403) ማረጋገጫ አላለፈም። በስልክ ላይ የድምፅ ቀረጻን ወይም የጽሁፍ ውይይትን ከግል API Key ጋር መጠቀም ይችላሉ።"
+                    raw.contains("unable to resolve host") || raw.contains("failed to connect") || raw.contains("network") ->
+                        "የቀጥታ ድምፅ ግንኙነት አልተሳካም፦ የኢንተርኔት ግንኙነት የለም።"
+                    else ->
+                        "የቀጥታ ድምፅ ግንኙነት አልተሳካም፦ ${e.localizedMessage ?: "እባክዎ እንደገና ይሞክሩ"}"
+                }
                 _state.update {
                     it.copy(
                         isConnecting = false,
                         isActive = false,
-                        errorMessage = "የቀጥታ ድምፅ ግንኙነት አልተሳካም፦ ${e.localizedMessage ?: "እባክዎ እንደገና ይሞክሩ"}"
+                        errorMessage = friendlyErr
                     )
                 }
             }

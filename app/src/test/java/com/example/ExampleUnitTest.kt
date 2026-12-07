@@ -99,5 +99,24 @@ class ExampleUnitTest {
 
         val appCheckMsg = service.toAmharicError(IllegalStateException("App Check attestation failed"), hasUserKey = false)
         assertTrue(appCheckMsg.contains("App Check"))
+
+        val combined403 = service.toAmharicError(
+            IllegalStateException("Firebase AI: HTTP 403 Forbidden | Personal Key: HTTP 429 Quota"),
+            hasUserKey = true
+        )
+        assertTrue(combined403.contains("App Check"))
+
+        val timeoutMsg = service.toAmharicError(java.net.SocketTimeoutException("Read timed out"), hasUserKey = true)
+        assertTrue(timeoutMsg.contains("ጊዜው አልፏል"))
+
+        val offlineMsg = service.toAmharicError(java.net.UnknownHostException("Unable to resolve host"), hasUserKey = false)
+        assertTrue(offlineMsg.contains("ኢንተርኔት"))
+    }
+
+    @Test
+    fun `sanitizeApiKey strips env prefixes quotes and whitespace`() {
+        assertEquals("AIzaTest1234", GeminiJudicialService.sanitizeApiKey("GEMINI_API_KEY=\"AIzaTest1234\"\n"))
+        assertEquals("AIzaBearer99", GeminiJudicialService.sanitizeApiKey("  Bearer 'AIzaBearer99'  "))
+        assertEquals("AIzaClean", GeminiJudicialService.sanitizeApiKey(" AIza Clean "))
     }
 }

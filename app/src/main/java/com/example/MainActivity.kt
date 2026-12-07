@@ -211,6 +211,7 @@ private fun AuthenticatedJudicialShell(
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsStateWithLifecycle()
     val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncingNow.collectAsStateWithLifecycle()
+    val cloudStatus by viewModel.cloudStatus.collectAsStateWithLifecycle()
     val knownAccounts by viewModel.knownAccounts.collectAsStateWithLifecycle()
     val learnedCount by viewModel.learnedStyleCount.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsModal.collectAsStateWithLifecycle()
@@ -337,6 +338,7 @@ private fun AuthenticatedJudicialShell(
                     pendingSyncCount = pendingSyncCount,
                     lastSyncError = lastSyncError,
                     isSyncing = isSyncing,
+                    cloudStatus = cloudStatus,
                     learnedCount = learnedCount,
                     hasNotificationPermission = hasNotificationPermission,
                     biometricLockEnabled = biometricEnabled,
@@ -347,6 +349,7 @@ private fun AuthenticatedJudicialShell(
                     onSelectMenu = ::selectMenuWithArchivesBiometric,
                     onSaveAndTestApiKey = viewModel::saveAndTestApiKey,
                     onClearApiKey = viewModel::clearUserApiKey,
+                    onTestConnection = viewModel::testGeminiConnection,
                     onRequestNotificationPermission = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -450,6 +453,10 @@ private fun AuthenticatedJudicialShell(
                                 archivesState = archivesState,
                                 filteredCases = filteredArchives,
                                 learnedStyleCount = learnedCount,
+                                cloudStatus = cloudStatus,
+                                pendingSyncCount = pendingSyncCount,
+                                isSyncing = isSyncing,
+                                onSyncCloudNow = { viewModel.syncPendingNow(silent = false) },
                                 onSearchChange = viewModel::updateArchiveSearch,
                                 onFilterTypeChange = viewModel::updateArchiveFilterType,
                                 onDefaultImportTypeChange = viewModel::updateDefaultImportType,
@@ -484,6 +491,11 @@ private fun AuthenticatedJudicialShell(
             biometricLockEnabled = biometricEnabled,
             lastConnectionStatus = lastConnectionStatus,
             isTestingConnection = isTestingConnection,
+            cloudStatus = cloudStatus,
+            pendingSyncCount = pendingSyncCount,
+            isSyncing = isSyncing,
+            currentUserEmail = currentUserEmail,
+            currentUserUid = currentUserId,
             onSelectModel = viewModel::setSelectedModel,
             onSaveAndTestApiKey = viewModel::saveAndTestApiKey,
             onClearApiKey = viewModel::clearUserApiKey,
@@ -494,6 +506,7 @@ private fun AuthenticatedJudicialShell(
                 }
             },
             onTestConnection = viewModel::testGeminiConnection,
+            onVerifyCloudSync = { viewModel.syncPendingNow(silent = false) },
             onDismiss = { viewModel.toggleSettingsModal(false) }
         )
     }

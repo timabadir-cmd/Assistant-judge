@@ -12,7 +12,6 @@ import com.example.model.JudicialCase
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ServerException
@@ -34,10 +33,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 private const val TAG = "GeminiJudicialService"
 private const val PRIMARY_FIREBASE_TIMEOUT_MS = 28_000L
@@ -66,6 +69,20 @@ data class CompanionStreamChunk(
 
 class GeminiJudicialService {
 
+    companion object {
+        fun sanitizeApiKey(raw: String): String {
+            var cleaned = raw.trim()
+            if (cleaned.startsWith("GEMINI_API_KEY=", ignoreCase = true)) {
+                cleaned = cleaned.substringAfter("=").trim()
+            }
+            if (cleaned.startsWith("Bearer ", ignoreCase = true)) {
+                cleaned = cleaned.removeRange(0, 7).trim()
+            }
+            cleaned = cleaned.trim('"', '\'', '`', ' ', '\n', '\r', '\t')
+            return cleaned.filterNot { it.isWhitespace() }
+        }
+    }
+
     @Volatile
     private var cachedDiscoveredKey: String = ""
 
@@ -76,7 +93,7 @@ class GeminiJudicialService {
         modelName: String,
         level: ThinkingLevel?,
         useGoogleSearch: Boolean = false
-    ): GenerativeModel = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+    ): GenerativeModel = Firebase.ai.generativeModel(
         modelName = modelName,
         generationConfig = if (level != null) {
             generationConfig {
@@ -161,21 +178,23 @@ class GeminiJudicialService {
             GeminiModelOption.HYDROGEN_4 -> listOf(
                 "gemini-2.5-flash",
                 "gemini-2.5-flash-lite",
+                "gemini-flash-latest",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
                 "gemini-3.5-flash-lite"
             )
             GeminiModelOption.FLASH_3_8 -> listOf(
                 "gemini-2.5-flash",
-                "gemini-3.8-flash",
                 "gemini-2.5-flash-lite",
+                "gemini-flash-latest",
+                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-4-hydrogen"
             )
             GeminiModelOption.PRO_4_ARGON -> listOf(
                 "gemini-2.5-pro",
-                "gemini-4-argon",
                 "gemini-2.5-flash",
+                "gemini-4-argon",
                 "gemini-4-hydrogen",
                 "gemini-2.5-flash-lite",
                 "gemini-3.5-flash-lite"
@@ -184,7 +203,7 @@ class GeminiJudicialService {
 
     suspend fun testConnection(option: GeminiModelOption, userApiKey: String): Result<ConnectionTestOutcome> {
         val start = System.currentTimeMillis()
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         return try {
             val label = if (trimmedKey.isNotEmpty()) {
                 try {
@@ -194,7 +213,7 @@ class GeminiJudicialService {
                         preferPro = option == GeminiModelOption.PRO_4_ARGON,
                         promptParts = listOf(RestPart.Text("Reply with OK only."))
                     )
-                    "Personal Key • ${option.restModelId}"
+                    "Personal API Key • Gemini REST"
                 } catch (restErr: Exception) {
                     if (!shouldFallbackRestToFirebase(restErr)) throw restErr
                     Log.w(TAG, "Personal key connection test failed (${restErr.message}); testing Firebase AI fallback", restErr)
@@ -228,7 +247,7 @@ class GeminiJudicialService {
         pageBitmaps: List<Bitmap>,
         fileName: String
     ): Result<String> {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val instruction =
             "ከዚህ '$fileName' የPDF ሰነድ ገጾች ላይ ያለውን የአማርኛ እና የእንግሊዝኛ ጽሑፍ ቃል በቃል ያለምንም ማሻሻያ አውጣ።\n" +
                 "1. ቅደም ተከተሉን ጠብቅ።\n" +
@@ -289,7 +308,7 @@ class GeminiJudicialService {
         mimeType: String,
         focusPrompt: String = ""
     ): Result<String> {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val instruction = buildString {
             append("በሐረሪ ክልል ከፍተኛ ፍርድ ቤት ለዳኛ ኑህ የቀረበውን '$fileName' ሰነድ በጥልቀት ተንትን።\n")
             append("1. የሰነዱ ዋና ዓይነትና ዓላማ\n")
@@ -362,7 +381,7 @@ class GeminiJudicialService {
         mimeType: String,
         contextLabel: String
     ): Result<String> {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val instruction =
             "ይህ የፍርድ ቤት ወይም የዳኛ ድምፅ ቅጂ ነው ($contextLabel)።\n" +
                 "1. በድምፅ ቅጂው ውስጥ የተነገረውን ቃል በቃል (በአማርኛ፣ በእንግሊዝኛ ወይም በኦሮምኛ እንደተነገረው) በትክክል ጻፍ (Transcribe)።\n" +
@@ -433,7 +452,7 @@ class GeminiJudicialService {
         plaintiffRawDocs: List<Pair<ByteArray, String>> = emptyList(),
         defendantRawDocs: List<Pair<ByteArray, String>> = emptyList()
     ): Result<SummarizedArgumentsResult> {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val systemInstruction = """
             አንተ በሐረሪ ክልል ከፍተኛ ፍርድ ቤት የዳኛ ኑህ መሀመድ የሕግ ረዳት ነህ።
             በዚህ ደረጃ ውሳኔ ወይም ብይን ገና አትጽፍም! ተልዕኮህ የቀረቡትን የከሳሽ/ይግባኝ ባይ ክስ እና የተከሳሽ/መልስ ሰጪ መልስ ፎቶዎችን፣ ሰነዶችንና ማስታወሻዎችን በጥንቃቄ አንብበህ (OCR/Document Analysis)፣ የግራ ቀኙን ዋና መከራከሪያዎች፣ የቀረቡ ማስረጃዎችን፣ የገንዘብ/የንብረት ጥያቄዎችን እና ሊያዙ የሚገባቸውን ጭብጦች ለዳኛ ኑህ በግልጽ ማጠቃለል ነው።
@@ -602,7 +621,7 @@ class GeminiJudicialService {
         defendantBitmaps: List<Bitmap>,
         semanticContext: SemanticStyleContext
     ): Flow<String> = flow {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val systemPrompt = JudicialTemplates.buildSystemInstruction(caseType)
         val userPrompt = buildString {
             append("የመዝገብ ዝርዝር መረጃ፦\n")
@@ -644,14 +663,15 @@ class GeminiJudicialService {
                     defendantBitmaps.forEach { image(it) }
                 }
             }
-            streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
-                withTimeout(CALL_TIMEOUT_MS) {
-                    model.generateContentStream(inputContent).collect { chunk ->
-                        val piece = chunk.text.orEmpty()
-                        if (piece.isNotEmpty()) {
-                            accumulated.append(piece)
-                            emit(accumulated.toString())
-                        }
+            streamFirebaseWithFallback(
+                models = firebaseChainFor(option),
+                hasEmitted = { accumulated.isNotEmpty() }
+            ) { model ->
+                model.generateContentStream(inputContent).collect { chunk ->
+                    val piece = chunk.text.orEmpty()
+                    if (piece.isNotEmpty()) {
+                        accumulated.append(piece)
+                        emit(accumulated.toString())
                     }
                 }
             }
@@ -706,7 +726,7 @@ class GeminiJudicialService {
         instruction: String,
         styleContext: SemanticStyleContext
     ): Flow<String> = flow {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val systemPrompt = JudicialTemplates.buildSystemInstruction(caseType)
         val prompt = """
             $systemPrompt
@@ -724,14 +744,15 @@ class GeminiJudicialService {
 
         val accumulated = StringBuilder()
         suspend fun runFirebaseRefineStream() {
-            streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
-                withTimeout(CALL_TIMEOUT_MS) {
-                    model.generateContentStream(prompt).collect { chunk ->
-                        val piece = chunk.text.orEmpty()
-                        if (piece.isNotEmpty()) {
-                            accumulated.append(piece)
-                            emit(accumulated.toString())
-                        }
+            streamFirebaseWithFallback(
+                models = firebaseChainFor(option),
+                hasEmitted = { accumulated.isNotEmpty() }
+            ) { model ->
+                model.generateContentStream(prompt).collect { chunk ->
+                    val piece = chunk.text.orEmpty()
+                    if (piece.isNotEmpty()) {
+                        accumulated.append(piece)
+                        emit(accumulated.toString())
                     }
                 }
             }
@@ -775,7 +796,7 @@ class GeminiJudicialService {
         activeCase: JudicialCase?,
         enableGoogleSearch: Boolean = false
     ): Flow<CompanionStreamChunk> = flow {
-        val trimmedKey = userApiKey.trim()
+        val trimmedKey = sanitizeApiKey(userApiKey)
         val archiveDigest = StyleLearningEngine.buildCompanionArchiveDigest(archivedCases)
         val activeCaseContext = activeCase?.let {
             """
@@ -813,26 +834,27 @@ class GeminiJudicialService {
         val collectedSources = linkedMapOf<String, GroundingSource>()
 
         suspend fun runFirebaseCompanionStream() {
-            streamFirebaseWithFallback(firebaseChainFor(option, useGoogleSearch = enableGoogleSearch)) { model ->
-                withTimeout(CALL_TIMEOUT_MS) {
-                    model.generateContentStream(fullPrompt).collect { chunk ->
-                        val groundingChunks = chunk.candidates.firstOrNull()?.groundingMetadata?.groundingChunks
-                        groundingChunks?.forEach { gc ->
-                            val web = gc.web
-                            val uri = web?.uri.orEmpty()
-                            val title = web?.title?.takeIf { it.isNotBlank() } ?: web?.domain.orEmpty()
-                            if (uri.isNotBlank()) {
-                                collectedSources[uri] = GroundingSource(
-                                    title = title.ifBlank { uri },
-                                    uri = uri
-                                )
-                            }
+            streamFirebaseWithFallback(
+                models = firebaseChainFor(option, useGoogleSearch = enableGoogleSearch),
+                hasEmitted = { accumulated.isNotEmpty() }
+            ) { model ->
+                model.generateContentStream(fullPrompt).collect { chunk ->
+                    val groundingChunks = chunk.candidates.firstOrNull()?.groundingMetadata?.groundingChunks
+                    groundingChunks?.forEach { gc ->
+                        val web = gc.web
+                        val uri = web?.uri.orEmpty()
+                        val title = web?.title?.takeIf { it.isNotBlank() } ?: web?.domain.orEmpty()
+                        if (uri.isNotBlank()) {
+                            collectedSources[uri] = GroundingSource(
+                                title = title.ifBlank { uri },
+                                uri = uri
+                            )
                         }
-                        val piece = chunk.text.orEmpty()
-                        if (piece.isNotEmpty() || collectedSources.isNotEmpty()) {
-                            accumulated.append(piece)
-                            emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
-                        }
+                    }
+                    val piece = chunk.text.orEmpty()
+                    if (piece.isNotEmpty() || collectedSources.isNotEmpty()) {
+                        accumulated.append(piece)
+                        emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
                     }
                 }
             }
@@ -1016,7 +1038,7 @@ class GeminiJudicialService {
         onGroundingSources: (List<GroundingSource>) -> Unit = {},
         onChunk: suspend (String) -> Unit
     ) {
-        val bodyJson = withContext(Dispatchers.Default) {
+        val primaryBodyJson = withContext(Dispatchers.Default) {
             buildRestRequestJson(promptParts, enableGoogleSearch = enableGoogleSearch)
         }
         val tried = LinkedHashSet<String>()
@@ -1025,7 +1047,7 @@ class GeminiJudicialService {
         val cachedForKey = if (cachedDiscoveredKey == apiKey) cachedDiscoveredModels else emptyList()
         val initialQueue = (modelChain + cachedForKey).distinct()
 
-        suspend fun tryStreamModels(candidates: List<String>): Boolean {
+        suspend fun tryStreamModels(candidates: List<String>, bodyJson: String): Boolean {
             for (modelName in candidates) {
                 if (!tried.add(modelName)) continue
                 var backoffMs = 800L
@@ -1071,14 +1093,25 @@ class GeminiJudicialService {
             return false
         }
 
-        if (tryStreamModels(initialQueue)) return
+        if (tryStreamModels(initialQueue, primaryBodyJson)) return
 
         // Dynamic fallback: discover live models available to this API key and stream immediately
         val discovered = withContext(Dispatchers.IO) { fetchAvailableRestModels(apiKey, preferPro) }
         if (discovered.isNotEmpty()) {
             cachedDiscoveredKey = apiKey
             cachedDiscoveredModels = discovered
-            if (tryStreamModels(discovered)) return
+            if (tryStreamModels(discovered, primaryBodyJson)) return
+        }
+
+        // If Google Search tool failed cleanly before streaming, retry without google_search tool
+        val googleSearchErr = bestError
+        if (enableGoogleSearch && googleSearchErr != null && isModelOrToolUnsupported(googleSearchErr)) {
+            tried.clear()
+            val plainBodyJson = withContext(Dispatchers.Default) {
+                buildRestRequestJson(promptParts, enableGoogleSearch = false)
+            }
+            val combinedQueue = (initialQueue + discovered).distinct()
+            if (tryStreamModels(combinedQueue, plainBodyJson)) return
         }
 
         throw bestError ?: IllegalStateException("Gemini REST stream failed")
@@ -1346,6 +1379,7 @@ class GeminiJudicialService {
 
     private suspend fun streamFirebaseWithFallback(
         models: List<GenerativeModel>,
+        hasEmitted: () -> Boolean = { false },
         block: suspend (GenerativeModel) -> Unit
     ) {
         var bestError: Exception? = null
@@ -1361,13 +1395,14 @@ class GeminiJudicialService {
                 } catch (e: TimeoutCancellationException) {
                     Log.w(TAG, "Firebase AI stream timeout on model #$index/$attempt", e)
                     bestError = pickMoreInformativeError(bestError, e)
+                    if (hasEmitted()) throw e
                     break
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Firebase AI stream error on model #$index: ${e.message}", e)
                     bestError = pickMoreInformativeError(bestError, e)
-                    if (isAppCheckOrOfflineFatal(e)) throw e
+                    if (hasEmitted() || isAppCheckOrOfflineFatal(e)) throw e
                     if (isModelOrToolUnsupported(e) || isQuotaRateLimitError(e) || isBillingOrTierError(e)) {
                         // Move immediately to next model in chain
                         break
@@ -1391,8 +1426,13 @@ class GeminiJudicialService {
     }
 
     private fun isAppCheckOrOfflineFatal(e: Exception): Boolean {
+        if (e is UnknownHostException || e is ConnectException || e is SSLException) return true
         val msg = (e.message ?: "").lowercase()
         return msg.contains("app check") ||
+            msg.contains("appcheck") ||
+            msg.contains("attestation") ||
+            msg.contains("permission_denied") ||
+            msg.contains("403") ||
             msg.contains("unable to resolve host") ||
             msg.contains("failed to connect") ||
             msg.contains("network is unreachable")
@@ -1411,9 +1451,11 @@ class GeminiJudicialService {
         val code = (e as? RestApiException)?.httpCode
         return when {
             code == 401 || msg.contains("api_key_invalid") || msg.contains("api key not valid") -> 100
-            msg.contains("app check") || code == 403 || msg.contains("403") -> 90
+            msg.contains("app check") || msg.contains("appcheck") || code == 403 || msg.contains("403") -> 90
             isQuotaRateLimitError(e) -> 80
-            e is TimeoutCancellationException || e is RequestTimeoutException || code == 503 || code == 500 || isTransientRetryable(e) -> 70
+            e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ||
+                code == 503 || code == 500 || isTransientRetryable(e) -> 70
+            e is UnknownHostException || e is ConnectException || e is SSLException -> 75
             isModelOrToolUnsupported(e) -> 40
             else -> 60
         }
@@ -1455,13 +1497,13 @@ class GeminiJudicialService {
     }
 
     private fun isTransientRetryable(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is SocketTimeoutException) return true
         if (e is RestApiException && (e.httpCode == 429 || e.httpCode == 503 || e.httpCode == 500 || e.httpCode == 504)) {
             return true
         }
         val msg = (e.message ?: "").lowercase()
         if (e is ServerException) {
-            if ("app check" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) {
+            if ("app check" in msg || "appcheck" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) {
                 return false
             }
             return true
@@ -1469,6 +1511,8 @@ class GeminiJudicialService {
         return isQuotaRateLimitError(e) ||
             msg.contains("503") ||
             msg.contains("504") ||
+            msg.contains("timed out") ||
+            msg.contains("timeout") ||
             msg.contains("unavailable") ||
             msg.contains("overloaded") ||
             msg.contains("high demand") ||
@@ -1478,45 +1522,67 @@ class GeminiJudicialService {
 
     private fun shouldFallbackRestToFirebase(e: Exception): Boolean {
         val code = (e as? RestApiException)?.httpCode
-        val msg = (e.message ?: "").lowercase()
-        if (code == 401 || msg.contains("api_key_invalid") || msg.contains("api key not valid")) {
-            return false
-        }
-        return code == 429 ||
-            code == 404 ||
+        return code == 400 ||
+            code == 401 ||
             code == 403 ||
-            code == 503 ||
+            code == 404 ||
+            code == 429 ||
             code == 500 ||
+            code == 503 ||
+            code == 504 ||
             e is TimeoutCancellationException ||
+            e is SocketTimeoutException ||
             isQuotaRateLimitError(e) ||
             isModelOrToolUnsupported(e) ||
             isTransientRetryable(e)
     }
 
+    private fun hasRootException(t: Throwable, check: (Throwable) -> Boolean): Boolean {
+        return generateSequence(t) { it.cause }.any(check)
+    }
+
     fun toAmharicError(e: Throwable, hasUserKey: Boolean = false): String {
         val rawFull = e.message ?: e.localizedMessage ?: ""
         val raw = rawFull.lowercase()
-        val detailTag = rawFull.trim().take(130).takeIf { it.isNotBlank() }?.let { "\n[ዝርዝር፦ $it]" }.orEmpty()
+        val detailTag = rawFull.trim().take(150).takeIf { it.isNotBlank() }?.let { "\n[ዝርዝር፦ $it]" }.orEmpty()
+        val isCombinedRestAndFb = raw.contains("firebase ai:") && raw.contains("| personal key:")
         return when {
-            e is TimeoutCancellationException || e is RequestTimeoutException ->
+            hasRootException(e) {
+                it is UnknownHostException || it is ConnectException || it is SSLException
+            } || raw.contains("unable to resolve host") || raw.contains("failed to connect") ||
+                raw.contains("network is unreachable") || raw.contains("offline") ||
+                (hasRootException(e) { it is IOException } && raw.contains("network")) ->
+                "የኢንተርኔት ግንኙነት የለም ወይም ከGoogle/Firebase ጋር መገናኘት አልተቻለም። እባክዎ ዋይፋይ/ሞባይል ዳታ አረጋግጠው እንደገና ይሞክሩ።$detailTag"
+
+            e is TimeoutCancellationException || e is RequestTimeoutException ||
+                hasRootException(e) { it is SocketTimeoutException } ||
+                raw.contains("timed out") || raw.contains("timeout") ->
                 "የAI ምላሽ ጊዜው አልፏል። እባክዎ ኢንተርኔትዎን አረጋግጠው እንደገና ይሞክሩ።$detailTag"
+
             raw.contains("401") || raw.contains("api key not valid") || raw.contains("api_key_invalid") ->
-                "ያስገቡት Gemini API Key ትክክል አይደለም። ከGoogle AI Studio ትክክለኛውን ቁልፍ Paste ያድርጉ ወይም ቁልፉን አጽድተው ነጻውን Firebase AI ይጠቀሙ።"
-            raw.contains("app check") || (raw.contains("403") && !raw.contains("personal key")) ->
-                "የFirebase AI / App Check (HTTP 403) ማረጋገጫ ስህተት ተፈጥሯል። እባክዎ ኢንተርኔትዎን አረጋግጠው እንደገና ይሞክሩ ወይም ከላይ የግል Gemini API Key ያስገቡ።$detailTag"
+                "ያስገቡት Gemini API Key ትክክል አይደለም። ከGoogle AI Studio ትክክለኛውን ቁልፍ Paste ያድርጉ (ወይም ቁልፉን አጽድተው ነጻውን Firebase AI ይሞክሩ)።$detailTag"
+
+            raw.contains("app check") || raw.contains("appcheck") || raw.contains("attestation") ||
+                (raw.contains("403") && (isCombinedRestAndFb || !hasUserKey || raw.contains("firebase ai:"))) ->
+                "የFirebase AI / App Check (HTTP 403) ማረጋገጫ ስህተት ተፈጥሯል። አፑ በስልክ ላይ በDebug APK ከተጫነ ነጻውን አገልግሎት ለማለፍ ከላይ 'API Key አስገባ' ውስጥ ከaistudio.google.com/apikey ነጻ የግል Gemini API Key Paste ያድርጉ።$detailTag"
+
+            raw.contains("403") ->
+                "ያስገቡት API Key ወይም ፕሮጀክት የGenerative Language API ፈቃድ የለውም (HTTP 403)።$detailTag"
+
             raw.contains("404") || raw.contains("no longer available") || raw.contains("not found") ->
-                "የተመረጠው የGemini ሞዴል ለዚህ መለያ አልተገኘም (HTTP 404)። እባክዎ የግል API Key ካለዎት አጽድተው Firebase AI ይሞክሩ ወይም በቅንብር 'Gemini 4 Hydrogen' / 'Gemini 3.8 Flash' ይምረጡ።$detailTag"
+                "የተመረጠው የGemini ሞዴል ለዚህ መለያ አልተገኘም (HTTP 404)። እባክዎ የግል API Key ካለዎት 'አስቀምጥ እና ሞክር' ይጫኑ ወይም ቁልፉን አጽድተው Firebase AI ይሞክሩ።$detailTag"
+
             isQuotaRateLimitError(e as? Exception ?: Exception(rawFull)) ->
                 if (hasUserKey) {
-                    "ያስገቡት API Key የጥያቄ ገደብ (HTTP 429) ደርሷል እና Firebase AI Fallback አልተሳካም። ነጻውን Firebase AI ለመጠቀም ከላይ API Key 'አጽዳ' ይጫኑ ወይም ጥቂት ሰከንዶች ይቆዩ።$detailTag"
+                    "ያስገቡት API Key የጥያቄ ገደብ (HTTP 429) ደርሷል። ትንሽ ቆይተው ይሞክሩ ወይም አዲስ API Key ያስገቡ (ወይም Key አጽድተው Firebase AI ይሞክሩ)።$detailTag"
                 } else {
-                    "የAI አገልግሎት የጥያቄ ገደብ (HTTP 429) ደርሷል። እባክዎ ጥቂት ሰከንዶች ቆይተው ይሞክሩ ወይም ከላይ የራስዎን API Key ያስገቡ።$detailTag"
+                    "የFirebase AI አገልግሎት የጥያቄ ገደብ (HTTP 429) ደርሷል። ከላይ 'API Key አስገባ' ውስጥ የራስዎን ነጻ Gemini API Key ያስገቡ ወይም ጥቂት ሰከንዶች ይቆዩ።$detailTag"
                 }
+
             raw.contains("503") || raw.contains("overloaded") || raw.contains("high demand") || raw.contains("unavailable") ->
                 "የGemini አገልግሎት በጊዜያዊነት ተጨናንቋል (503)። እባክዎ ጥቂት ሰከንዶች ቆይተው እንደገና ይሞክሩ።$detailTag"
-            raw.contains("network") || raw.contains("unable to resolve host") || raw.contains("offline") || raw.contains("failed to connect") ->
-                "የኢንተርኔት ግንኙነት የለም። መረጃዎ በአካባቢው (Offline) ተቀምጧል፤ ግንኙነት ሲመለስ ይመሳሰላል።"
-            else -> "ስህተት ተፈጥሯል፦ ${e.localizedMessage ?: "ያልታወቀ ችግር"}"
+
+            else -> "ከGemini API ጋር መገናኘት አልተቻለም፦ ${e.localizedMessage ?: "ያልታወቀ ችግር"}"
         }
     }
 }
