@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiJudicialService
@@ -12,6 +13,7 @@ import com.example.ai.LiveVoiceState
 import com.example.ai.StyleLearningEngine
 import com.example.ai.TranslationPair
 import com.example.data.local.JudicialPreferences
+import com.example.data.local.SavedGoogleAccount
 import com.example.data.repository.JudicialRepository
 import com.example.model.AttachedDocAttachment
 import com.example.model.CaseType
@@ -131,6 +133,9 @@ class JudicialViewModel(
     private val _isSyncingNow = MutableStateFlow(false)
     val isSyncingNow: StateFlow<Boolean> = _isSyncingNow.asStateFlow()
 
+    private val _lastSyncError = MutableStateFlow<String?>(null)
+    val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
+
     private val audioHelper = AudioCaptureHelper()
     private val liveVoiceManager = LiveJudicialVoiceManager()
     val liveVoiceState: StateFlow<LiveVoiceState> = liveVoiceManager.state
@@ -183,8 +188,10 @@ class JudicialViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
 
-    val pendingSyncCount: StateFlow<Int> = allCases
-        .map { list -> list.count { it.syncStatus != SyncStatus.SYNCED } }
+    val knownAccounts: StateFlow<List<SavedGoogleAccount>> = prefs.knownGoogleAccounts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val pendingSyncCount: StateFlow<Int> = repository.observeTotalPendingSyncCount(currentUserId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -206,10 +213,21 @@ class JudicialViewModel(
 
     private fun startRemoteSyncObservers() {
         viewModelScope.launch {
-            repository.observeAndMergeRemoteCases(currentUserId).collectLatest { /* handled via Room */ }
+            repository.observeAndMergeRemoteCases(currentUserId).collectLatest { res ->
+                res.fold(
+                    onSuccess = { _lastSyncError.value = null },
+                    onFailure = { err ->
+                        _lastSyncError.value = err.localizedMessage ?: err.message ?: "የCloud ማመሳሰል ስህተት"
+                    }
+                )
+            }
         }
         viewModelScope.launch {
-            repository.observeAndMergeRemoteCompanionChats(currentUserId).collectLatest { /* handled via Room */ }
+            repository.observeAndMergeRemoteCompanionChats(currentUserId).collectLatest { res ->
+                res.onFailure { err ->
+                    _lastSyncError.value = err.localizedMessage ?: err.message ?: "የውይይት Cloud ማመሳሰል ስህተት"
+                }
+            }
         }
         viewModelScope.launch {
             isOnline.collectLatest { online ->
@@ -277,11 +295,10 @@ class JudicialViewModel(
         val activeKey = (overrideKey ?: userApiKey.value).trim()
         val result = geminiService.testConnection(model, activeKey)
         result.fold(
-            onSuccess = { latency ->
-                val modeLabel = if (activeKey.isNotEmpty()) "Personal Key • ${model.restModelId}" else model.firebaseAiModelId
-                val status = "ተገናኝቷል ($modeLabel) • ${latency}ms"
+            onSuccess = { outcome ->
+                val status = "ተገናኝቷል (${outcome.sourceLabel}) • ${outcome.latencyMs}ms"
                 prefs.setLastConnectionStatus(status)
-                _toastEvents.tryEmit("የGemini ግንኙነት በተሳካ ሁኔታ ተረጋግጧል (${latency}ms)")
+                _toastEvents.tryEmit("የGemini ግንኙነት በተሳካ ሁኔታ ተረጋግጧል (${outcome.sourceLabel}, ${outcome.latencyMs}ms)")
             },
             onFailure = { err ->
                 val msg = err.message ?: "ግንኙነቱ አልተሳካም"
@@ -299,6 +316,7 @@ class JudicialViewModel(
             val res = repository.syncAllPending(currentUserId)
             res.fold(
                 onSuccess = { count ->
+                    _lastSyncError.value = null
                     if (!silent) {
                         val msg = if (count > 0) "$count መዝገቦች ወደ Cloud ተመሳስለዋል።"
                         else "ሁሉም መዝገቦች ቀድሞውኑ ተመሳስለዋል።"
@@ -306,8 +324,10 @@ class JudicialViewModel(
                     }
                 },
                 onFailure = { err ->
+                    val errText = err.localizedMessage ?: err.message ?: "የCloud ማመሳሰል አልተሳካም"
+                    _lastSyncError.value = errText
                     if (!silent) {
-                        _toastEvents.tryEmit("ማመሳሰል አልተቻለም፦ ${err.localizedMessage ?: "ከመስመር ውጭ"}")
+                        _toastEvents.tryEmit("ማመሳሰል አልተቻለም፦ $errText")
                     }
                 }
             )
@@ -541,7 +561,7 @@ class JudicialViewModel(
                 val rawPair = if (doc.isNativePdf) {
                     MediaAndDocumentUtils.readUriBytesForMultimodal(
                         appContext,
-                        Uri.parse(doc.uriString),
+                        doc.uriString.toUri(),
                         "application/pdf"
                     )
                 } else null
@@ -735,10 +755,10 @@ class JudicialViewModel(
                 doc.extractedText?.let { "[${doc.fileName}]\n$it" }
             }
             val plaintiffRawDocs = state.plaintiffDocs.filter { it.isNativePdf }.mapNotNull { doc ->
-                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, Uri.parse(doc.uriString), doc.mimeType)
+                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, doc.uriString.toUri(), doc.mimeType)
             }
             val defendantRawDocs = state.defendantDocs.filter { it.isNativePdf }.mapNotNull { doc ->
-                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, Uri.parse(doc.uriString), doc.mimeType)
+                MediaAndDocumentUtils.readUriBytesForMultimodal(appContext, doc.uriString.toUri(), doc.mimeType)
             }
 
             try {
@@ -782,6 +802,7 @@ class JudicialViewModel(
                     },
                     onFailure = { err ->
                         val msg = err.message ?: geminiService.toAmharicError(err, hasUserKey = userApiKey.value.isNotBlank())
+                        prefs.setLastConnectionStatus("ስህተት፦ ${msg.take(120)}")
                         _workspace.update {
                             it.copy(
                                 isSummarizing = false,
@@ -919,6 +940,7 @@ class JudicialViewModel(
             } catch (e: Exception) {
                 Log.e("JudicialVM", "Draft generation failed", e)
                 val errMsg = geminiService.toAmharicError(e, hasUserKey = userApiKey.value.isNotBlank())
+                prefs.setLastConnectionStatus("ስህተት፦ ${errMsg.take(120)}")
                 _workspace.update {
                     it.copy(generationStatus = GenerationStatus.Error(errMsg))
                 }
@@ -1168,10 +1190,12 @@ class JudicialViewModel(
                     }
                 }
                 repository.addCompanionMessageOfflineFirst(currentUserId, ChatRole.MODEL, fullReply, refId)
+                prefs.setLastConnectionStatus("ተገናኝቷል (${selectedModel.value.firebaseAiModelId})")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val errMsg = geminiService.toAmharicError(e, hasUserKey = userApiKey.value.isNotBlank())
+                prefs.setLastConnectionStatus("ስህተት፦ ${errMsg.take(120)}")
                 repository.addCompanionMessageOfflineFirst(currentUserId, ChatRole.MODEL, errMsg, refId)
                 _toastEvents.tryEmit(errMsg)
             } finally {

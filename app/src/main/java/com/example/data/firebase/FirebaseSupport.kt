@@ -1,9 +1,11 @@
 package com.example.data.firebase
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.core.content.edit
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -42,8 +44,8 @@ private const val AUTH_TAG = "Auth"
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
-private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+@SuppressLint("ApplySharedPref")
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
@@ -58,10 +60,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
                 )
-                // Synchronous commit() ensures the debug secret is persisted before provider init.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
+                // Synchronous commit ensures the debug secret is persisted before provider init.
+                prefs.edit(commit = true) {
+                    putString(DEBUG_SECRET_KEY, debugToken)
+                }
                 Log.d(APP_CHECK_TAG, "App Check debug secret configured successfully.")
             } else {
                 Log.w(APP_CHECK_TAG, "No debug token found in Intent extra.")
@@ -72,23 +74,14 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             )
             Log.d(APP_CHECK_TAG, "DebugAppCheckProviderFactory installed.")
         } else {
-            val resId = context.resources.getIdentifier(
-                RECAPTCHA_SITE_KEY_RES,
-                "string",
-                context.packageName
-            )
-            if (resId != 0) {
-                val siteKey = context.getString(resId)
-                if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                        RecaptchaAppCheckProviderFactory.getInstance(siteKey)
-                    )
-                    Log.d(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
-                } else {
-                    Log.e(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
-                }
+            val siteKey = context.getString(R.string.recaptcha_site_key)
+            if (siteKey.isNotBlank()) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+                )
+                Log.d(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
             } else {
-                Log.e(APP_CHECK_TAG, "recaptcha_site_key string resource not found in package.")
+                Log.e(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
             }
         }
     } catch (e: Exception) {
@@ -205,7 +198,8 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: () -> Unit = {},
+    clearPreviousCredentialFirst: Boolean = false
 ) {
     val clientId = try {
         context.getString(R.string.default_web_client_id)
@@ -220,6 +214,9 @@ fun onGoogleSignInClicked(
 
     scope.launch {
         try {
+            if (clearPreviousCredentialFirst) {
+                runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
+            }
             val activity = context as? Activity
                 ?: throw IllegalStateException("Activity context required for sign-in")
             val cred = credentialManager.getCredential(activity, request).credential
@@ -241,6 +238,69 @@ fun onGoogleSignInClicked(
         } catch (e: Exception) {
             Log.e(AUTH_TAG, "Google Sign-In failed", e)
             onAuthError(e.localizedMessage ?: "በGoogle መግባት አልተቻለም።")
+        }
+    }
+}
+
+fun onChooseFromAllGoogleAccountsClicked(
+    context: Context,
+    credentialManager: CredentialManager,
+    onAuthSuccess: () -> Unit,
+    onAuthError: (String) -> Unit,
+    scope: CoroutineScope,
+    onAuthCancelled: () -> Unit = {}
+) {
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+        return
+    }
+
+    // One credential option per GetCredentialRequest: shows ALL Google accounts on the device
+    // without auto-selecting a single account.
+    val allAccountsOption = GetGoogleIdOption.Builder()
+        .setFilterByAuthorizedAccounts(false)
+        .setServerClientId(clientId)
+        .setAutoSelectEnabled(false)
+        .build()
+    val request = GetCredentialRequest.Builder()
+        .addCredentialOption(allAccountsOption)
+        .build()
+
+    scope.launch {
+        try {
+            runCatching { credentialManager.clearCredentialState(ClearCredentialStateRequest()) }
+            val activity = context as? Activity
+                ?: throw IllegalStateException("Activity context required for account chooser")
+            val cred = credentialManager.getCredential(activity, request).credential
+            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+                FirebaseAuth.getInstance()
+                    .signInWithCredential(GoogleAuthProvider.getCredential(token, null))
+                    .await()
+                onAuthSuccess()
+            } else {
+                onAuthError("ያልተጠበቀ የማረጋገጫ ዓይነት ተመልሷል።")
+            }
+        } catch (e: NoCredentialException) {
+            // Fall back cleanly to interactive GetSignInWithGoogleOption sheet (add/pick Google account)
+            Log.w(AUTH_TAG, "All-accounts filter returned no credentials; falling back to GetSignInWithGoogleOption", e)
+            onGoogleSignInClicked(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = onAuthSuccess,
+                onAuthError = onAuthError,
+                scope = scope,
+                onAuthCancelled = onAuthCancelled,
+                clearPreviousCredentialFirst = false
+            )
+        } catch (e: GetCredentialCancellationException) {
+            Log.w(AUTH_TAG, "Multi-account Google chooser cancelled: ${e.message}", e)
+            onAuthCancelled()
+        } catch (e: Exception) {
+            Log.e(AUTH_TAG, "Multi-account Google sign-in failed", e)
+            onAuthError(e.localizedMessage ?: "የGoogle መለያ መምረጥ አልተቻለም።")
         }
     }
 }

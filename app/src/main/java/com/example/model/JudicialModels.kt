@@ -66,22 +66,22 @@ enum class GeminiModelOption(
         modelId = "gemini-4-hydrogen",
         restModelId = "gemini-4-hydrogen",
         firebaseAiModelId = "gemini-4-hydrogen",
-        amharicLabel = "ዋና ፈጣን ሞዴል (Gemini 4 Hydrogen)",
-        subtitle = "gemini-4-hydrogen • ለሰነድ፣ ፎቶ፣ ድምፅ እና Google Search ፍለጋ (Default)"
+        amharicLabel = "ዋና ፈጣን ሞዴል (Gemini 4 Hydrogen / Auto)",
+        subtitle = "gemini-4-hydrogen • ከ3.8 / 3.5-lite / 2.5 Flash ጋር በራስ-ሰር የሚቀያየር (Default)"
     ),
     FLASH_3_8(
         modelId = "gemini-3.8-flash",
         restModelId = "gemini-3.8-flash",
         firebaseAiModelId = "gemini-3.8-flash",
-        amharicLabel = "ፈጣን ሞዴል (Gemini 3.8 Flash)",
-        subtitle = "gemini-3.8-flash / 3.5-flash-lite • ለዕለታዊ ውሳኔ እና ፎቶ ንባብ ፈጣን"
+        amharicLabel = "ፈጣን ሞዴል (Gemini 3.8 / 2.5 Flash)",
+        subtitle = "gemini-3.8-flash / 2.5-flash / 3.5-flash-lite • ለዕለታዊ ውሳኔ እና ፎቶ ንባብ ፈጣን"
     ),
     PRO_4_ARGON(
         modelId = "gemini-4-argon",
         restModelId = "gemini-4-argon",
         firebaseAiModelId = "gemini-4-argon",
-        amharicLabel = "ጥልቅ ትንተና (Gemini 4 Argon)",
-        subtitle = "gemini-4-argon / 4-hydrogen • ለውስብስብ የሕግ ትርጓሜ እና ይግባኝ"
+        amharicLabel = "ጥልቅ ትንተና (Gemini 4 Argon / 2.5 Pro)",
+        subtitle = "gemini-4-argon / 2.5-pro • ለውስብስብ የሕግ ትርጓሜ እና ይግባኝ"
     );
 
     companion object {

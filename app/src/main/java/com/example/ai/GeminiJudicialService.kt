@@ -13,6 +13,9 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
@@ -37,10 +40,17 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 private const val TAG = "GeminiJudicialService"
-private const val CALL_TIMEOUT_MS = 90_000L
+private const val PRIMARY_FIREBASE_TIMEOUT_MS = 28_000L
+private const val FALLBACK_FIREBASE_TIMEOUT_MS = 38_000L
+private const val CALL_TIMEOUT_MS = 75_000L
 private const val MAX_RETRY_ATTEMPTS = 2
 
 private class RestApiException(val httpCode: Int, message: String) : Exception(message)
+
+data class ConnectionTestOutcome(
+    val sourceLabel: String,
+    val latencyMs: Long
+)
 
 data class SummarizedArgumentsResult(
     val plaintiffSummary: String,
@@ -64,14 +74,18 @@ class GeminiJudicialService {
 
     private fun buildFirebaseModel(
         modelName: String,
-        level: ThinkingLevel,
+        level: ThinkingLevel?,
         useGoogleSearch: Boolean = false
     ): GenerativeModel = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
         modelName = modelName,
-        generationConfig = generationConfig {
-            thinkingConfig = thinkingConfig {
-                thinkingLevel = level
+        generationConfig = if (level != null) {
+            generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
             }
+        } else {
+            null
         },
         tools = if (useGoogleSearch) listOf(Tool.googleSearch()) else null
     )
@@ -106,56 +120,100 @@ class GeminiJudicialService {
     ): List<GenerativeModel> =
         if (useGoogleSearch) {
             when (option) {
-                GeminiModelOption.PRO_4_ARGON -> listOf(firebaseHydrogenSearchModel, firebaseFlashSearchModel)
-                else -> listOf(firebaseHydrogenSearchModel, firebaseFlashSearchModel)
+                GeminiModelOption.FLASH_3_8 -> listOf(
+                    firebaseFlashSearchModel,
+                    firebaseHydrogenSearchModel,
+                    firebaseFlashModel,
+                    firebaseHydrogenModel,
+                    firebaseFlashLiteModel
+                )
+                else -> listOf(
+                    firebaseHydrogenSearchModel,
+                    firebaseFlashSearchModel,
+                    firebaseHydrogenModel,
+                    firebaseFlashModel,
+                    firebaseFlashLiteModel
+                )
             }
         } else {
             when (option) {
-                GeminiModelOption.HYDROGEN_4 -> listOf(firebaseHydrogenModel, firebaseFlashLiteModel)
-                GeminiModelOption.FLASH_3_8 -> listOf(firebaseFlashModel, firebaseFlashLiteModel)
-                GeminiModelOption.PRO_4_ARGON -> listOf(firebaseProModel, firebaseHydrogenModel, firebaseFlashLiteModel)
+                GeminiModelOption.HYDROGEN_4 -> listOf(
+                    firebaseHydrogenModel,
+                    firebaseFlashModel,
+                    firebaseFlashLiteModel
+                )
+                GeminiModelOption.FLASH_3_8 -> listOf(
+                    firebaseFlashModel,
+                    firebaseHydrogenModel,
+                    firebaseFlashLiteModel
+                )
+                GeminiModelOption.PRO_4_ARGON -> listOf(
+                    firebaseProModel,
+                    firebaseHydrogenModel,
+                    firebaseFlashModel,
+                    firebaseFlashLiteModel
+                )
             }
         }
 
     private fun restModelChainFor(option: GeminiModelOption): List<String> =
         when (option) {
             GeminiModelOption.HYDROGEN_4 -> listOf(
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
                 "gemini-3.5-flash-lite"
             )
             GeminiModelOption.FLASH_3_8 -> listOf(
+                "gemini-2.5-flash",
                 "gemini-3.8-flash",
-                "gemini-4-hydrogen",
-                "gemini-3.5-flash-lite"
+                "gemini-2.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-4-hydrogen"
             )
             GeminiModelOption.PRO_4_ARGON -> listOf(
+                "gemini-2.5-pro",
                 "gemini-4-argon",
+                "gemini-2.5-flash",
                 "gemini-4-hydrogen",
-                "gemini-3.8-flash",
+                "gemini-2.5-flash-lite",
                 "gemini-3.5-flash-lite"
             )
         }
 
-    suspend fun testConnection(option: GeminiModelOption, userApiKey: String): Result<Long> {
+    suspend fun testConnection(option: GeminiModelOption, userApiKey: String): Result<ConnectionTestOutcome> {
         val start = System.currentTimeMillis()
         val trimmedKey = userApiKey.trim()
         return try {
-            if (trimmedKey.isNotEmpty()) {
-                executeRestUnaryWithFallback(
-                    apiKey = trimmedKey,
-                    modelChain = restModelChainFor(option),
-                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                    promptParts = listOf(RestPart.Text("Reply with OK only."))
-                )
-            } else {
-                executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
-                    withTimeout(30_000L) {
-                        model.generateContent("Reply with OK only.")
+            val label = if (trimmedKey.isNotEmpty()) {
+                try {
+                    executeRestUnaryWithFallback(
+                        apiKey = trimmedKey,
+                        modelChain = restModelChainFor(option),
+                        preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                        promptParts = listOf(RestPart.Text("Reply with OK only."))
+                    )
+                    "Personal Key • ${option.restModelId}"
+                } catch (restErr: Exception) {
+                    if (!shouldFallbackRestToFirebase(restErr)) throw restErr
+                    Log.w(TAG, "Personal key connection test failed (${restErr.message}); testing Firebase AI fallback", restErr)
+                    try {
+                        executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
+                            model.generateContent("Reply with OK only.")
+                        }
+                        "Firebase AI (${option.firebaseAiModelId} • ከግል Key ገደብ/ስህተት ተቀይሮ)"
+                    } catch (fbErr: Exception) {
+                        throw combineRestAndFirebaseError(restErr, fbErr)
                     }
                 }
+            } else {
+                executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
+                    model.generateContent("Reply with OK only.")
+                }
+                "Firebase AI (${option.firebaseAiModelId})"
             }
-            Result.success(System.currentTimeMillis() - start)
+            Result.success(ConnectionTestOutcome(label, System.currentTimeMillis() - start))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -176,16 +234,7 @@ class GeminiJudicialService {
                 "1. ቅደም ተከተሉን ጠብቅ።\n" +
                 "2. ተጨማሪ አስተያየት አትጨምር፤ የሰነዱን ጽሑፍ ብቻ መልስ።"
         return try {
-            val text = if (trimmedKey.isNotEmpty()) {
-                val parts = mutableListOf<RestPart>(RestPart.Text(instruction))
-                pageBitmaps.take(8).forEach { parts.add(RestPart.Image(it)) }
-                executeRestUnaryWithFallback(
-                    apiKey = trimmedKey,
-                    modelChain = restModelChainFor(option),
-                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                    promptParts = parts
-                )
-            } else {
+            suspend fun runFirebaseOcr(): String {
                 val response = executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
                     withTimeout(CALL_TIMEOUT_MS) {
                         model.generateContent(
@@ -196,7 +245,30 @@ class GeminiJudicialService {
                         )
                     }
                 }
-                response.text?.trim().orEmpty()
+                return response.text?.trim().orEmpty()
+            }
+
+            val text = if (trimmedKey.isNotEmpty()) {
+                val parts = mutableListOf<RestPart>(RestPart.Text(instruction))
+                pageBitmaps.take(8).forEach { parts.add(RestPart.Image(it)) }
+                try {
+                    executeRestUnaryWithFallback(
+                        apiKey = trimmedKey,
+                        modelChain = restModelChainFor(option),
+                        preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                        promptParts = parts
+                    )
+                } catch (restErr: Exception) {
+                    if (!shouldFallbackRestToFirebase(restErr)) throw restErr
+                    Log.w(TAG, "Personal key REST failed (${restErr.message}); falling back to Firebase AI", restErr)
+                    try {
+                        runFirebaseOcr()
+                    } catch (fbErr: Exception) {
+                        throw combineRestAndFirebaseError(restErr, fbErr)
+                    }
+                }
+            } else {
+                runFirebaseOcr()
             }
             if (text.isNotBlank()) Result.success(text)
             else Result.failure(IllegalStateException("ከPDF ገጾች ጽሑፍ ማውጣት አልተቻለም።"))
@@ -229,20 +301,7 @@ class GeminiJudicialService {
             append("\nመልስህን በግልጽ፣ በአጭርና በተደራጀ አማርኛ አቅርብ።")
         }
         return try {
-            val resultText = if (trimmedKey.isNotEmpty()) {
-                val parts = mutableListOf<RestPart>(RestPart.Text(instruction))
-                if (!extractedText.isNullOrBlank()) {
-                    parts.add(RestPart.Text("=== የሰነዱ ጽሑፍ ($fileName) ===\n${extractedText.take(28_000)}"))
-                } else if (rawBytes != null && rawBytes.isNotEmpty()) {
-                    parts.add(RestPart.InlineBytes(rawBytes, mimeType))
-                }
-                executeRestUnaryWithFallback(
-                    apiKey = trimmedKey,
-                    modelChain = restModelChainFor(option),
-                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                    promptParts = parts
-                )
-            } else {
+            suspend fun runFirebaseDoc(): String {
                 val response = executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
                     withTimeout(CALL_TIMEOUT_MS) {
                         model.generateContent(
@@ -257,7 +316,34 @@ class GeminiJudicialService {
                         )
                     }
                 }
-                response.text?.trim().orEmpty()
+                return response.text?.trim().orEmpty()
+            }
+
+            val resultText = if (trimmedKey.isNotEmpty()) {
+                val parts = mutableListOf<RestPart>(RestPart.Text(instruction))
+                if (!extractedText.isNullOrBlank()) {
+                    parts.add(RestPart.Text("=== የሰነዱ ጽሑፍ ($fileName) ===\n${extractedText.take(28_000)}"))
+                } else if (rawBytes != null && rawBytes.isNotEmpty()) {
+                    parts.add(RestPart.InlineBytes(rawBytes, mimeType))
+                }
+                try {
+                    executeRestUnaryWithFallback(
+                        apiKey = trimmedKey,
+                        modelChain = restModelChainFor(option),
+                        preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                        promptParts = parts
+                    )
+                } catch (restErr: Exception) {
+                    if (!shouldFallbackRestToFirebase(restErr)) throw restErr
+                    Log.w(TAG, "Personal key REST doc failed (${restErr.message}); falling back to Firebase AI", restErr)
+                    try {
+                        runFirebaseDoc()
+                    } catch (fbErr: Exception) {
+                        throw combineRestAndFirebaseError(restErr, fbErr)
+                    }
+                }
+            } else {
+                runFirebaseDoc()
             }
             if (resultText.isNotBlank()) Result.success(resultText)
             else Result.failure(IllegalStateException("ከሰነዱ ትንተና ማግኘት አልተቻለም።"))
@@ -283,18 +369,7 @@ class GeminiJudicialService {
                 "2. አስፈላጊ ከሆነ በመጨረሻ ላይ የ2-3 መስመር አጭር ማጠቃለያ ጨምር።\n" +
                 "ግልጽ እና ለመዝገብ ዝግጁ የሆነ ጽሑፍ ብቻ ስጥ።"
         return try {
-            val resultText = if (trimmedKey.isNotEmpty()) {
-                val parts = listOf(
-                    RestPart.InlineBytes(audioBytes, mimeType),
-                    RestPart.Text(instruction)
-                )
-                executeRestUnaryWithFallback(
-                    apiKey = trimmedKey,
-                    modelChain = restModelChainFor(option),
-                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                    promptParts = parts
-                )
-            } else {
+            suspend fun runFirebaseAudio(): String {
                 val response = executeFirebaseUnaryWithFallback(firebaseChainFor(option)) { model ->
                     withTimeout(CALL_TIMEOUT_MS) {
                         model.generateContent(
@@ -305,7 +380,32 @@ class GeminiJudicialService {
                         )
                     }
                 }
-                response.text?.trim().orEmpty()
+                return response.text?.trim().orEmpty()
+            }
+
+            val resultText = if (trimmedKey.isNotEmpty()) {
+                val parts = listOf(
+                    RestPart.InlineBytes(audioBytes, mimeType),
+                    RestPart.Text(instruction)
+                )
+                try {
+                    executeRestUnaryWithFallback(
+                        apiKey = trimmedKey,
+                        modelChain = restModelChainFor(option),
+                        preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                        promptParts = parts
+                    )
+                } catch (restErr: Exception) {
+                    if (!shouldFallbackRestToFirebase(restErr)) throw restErr
+                    Log.w(TAG, "Personal key REST audio failed (${restErr.message}); falling back to Firebase AI", restErr)
+                    try {
+                        runFirebaseAudio()
+                    } catch (fbErr: Exception) {
+                        throw combineRestAndFirebaseError(restErr, fbErr)
+                    }
+                }
+            } else {
+                runFirebaseAudio()
             }
             if (resultText.isNotBlank()) Result.success(resultText)
             else Result.failure(IllegalStateException("ድምፁን ወደ ጽሑፍ መቀየር አልተቻለም።"))
@@ -380,28 +480,7 @@ class GeminiJudicialService {
         }
 
         return try {
-            val rawResponse = if (trimmedKey.isNotEmpty()) {
-                val parts = mutableListOf<RestPart>(
-                    RestPart.Text(systemInstruction),
-                    RestPart.Text(promptHeader)
-                )
-                if (plaintiffBitmaps.isNotEmpty() || plaintiffRawDocs.isNotEmpty()) {
-                    parts.add(RestPart.Text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፋይሎች ==="))
-                    plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
-                    plaintiffRawDocs.forEach { (bytes, mime) -> parts.add(RestPart.InlineBytes(bytes, mime)) }
-                }
-                if (defendantBitmaps.isNotEmpty() || defendantRawDocs.isNotEmpty()) {
-                    parts.add(RestPart.Text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፋይሎች ==="))
-                    defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
-                    defendantRawDocs.forEach { (bytes, mime) -> parts.add(RestPart.InlineBytes(bytes, mime)) }
-                }
-                executeRestUnaryWithFallback(
-                    apiKey = trimmedKey,
-                    modelChain = restModelChainFor(option),
-                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                    promptParts = parts
-                )
-            } else {
+            suspend fun runFirebaseSummarize(): String {
                 val inputContent = content {
                     text(systemInstruction)
                     text(promptHeader)
@@ -421,7 +500,42 @@ class GeminiJudicialService {
                         model.generateContent(inputContent)
                     }
                 }
-                response.text?.trim().orEmpty()
+                return response.text?.trim().orEmpty()
+            }
+
+            val rawResponse = if (trimmedKey.isNotEmpty()) {
+                val parts = mutableListOf<RestPart>(
+                    RestPart.Text(systemInstruction),
+                    RestPart.Text(promptHeader)
+                )
+                if (plaintiffBitmaps.isNotEmpty() || plaintiffRawDocs.isNotEmpty()) {
+                    parts.add(RestPart.Text("=== የከሳሽ / ይግባኝ ባይ ክስ እና ማስረጃ ፋይሎች ==="))
+                    plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
+                    plaintiffRawDocs.forEach { (bytes, mime) -> parts.add(RestPart.InlineBytes(bytes, mime)) }
+                }
+                if (defendantBitmaps.isNotEmpty() || defendantRawDocs.isNotEmpty()) {
+                    parts.add(RestPart.Text("=== የተከሳሽ / መልስ ሰጪ መልስ እና መከላከያ ፋይሎች ==="))
+                    defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
+                    defendantRawDocs.forEach { (bytes, mime) -> parts.add(RestPart.InlineBytes(bytes, mime)) }
+                }
+                try {
+                    executeRestUnaryWithFallback(
+                        apiKey = trimmedKey,
+                        modelChain = restModelChainFor(option),
+                        preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                        promptParts = parts
+                    )
+                } catch (restErr: Exception) {
+                    if (!shouldFallbackRestToFirebase(restErr)) throw restErr
+                    Log.w(TAG, "Personal key REST summarize failed (${restErr.message}); falling back to Firebase AI", restErr)
+                    try {
+                        runFirebaseSummarize()
+                    } catch (fbErr: Exception) {
+                        throw combineRestAndFirebaseError(restErr, fbErr)
+                    }
+                }
+            } else {
+                runFirebaseSummarize()
             }
 
             if (rawResponse.isBlank()) {
@@ -517,29 +631,7 @@ class GeminiJudicialService {
         }
 
         val accumulated = StringBuilder()
-        if (trimmedKey.isNotEmpty()) {
-            val parts = mutableListOf<RestPart>(
-                RestPart.Text(systemPrompt),
-                RestPart.Text(userPrompt)
-            )
-            if (plaintiffBitmaps.isNotEmpty()) {
-                parts.add(RestPart.Text("=== ማጣቀሻ የከሳሽ ፎቶዎች ==="))
-                plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
-            }
-            if (defendantBitmaps.isNotEmpty()) {
-                parts.add(RestPart.Text("=== ማጣቀሻ የተከሳሽ ፎቶዎች ==="))
-                defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
-            }
-            streamRestWithFallback(
-                apiKey = trimmedKey,
-                modelChain = restModelChainFor(option),
-                preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                promptParts = parts
-            ) { chunk ->
-                accumulated.append(chunk)
-                emit(accumulated.toString())
-            }
-        } else {
+        suspend fun runFirebaseDraftStream() {
             val inputContent = content {
                 text(systemPrompt)
                 text(userPrompt)
@@ -563,6 +655,42 @@ class GeminiJudicialService {
                     }
                 }
             }
+        }
+
+        if (trimmedKey.isNotEmpty()) {
+            val parts = mutableListOf<RestPart>(
+                RestPart.Text(systemPrompt),
+                RestPart.Text(userPrompt)
+            )
+            if (plaintiffBitmaps.isNotEmpty()) {
+                parts.add(RestPart.Text("=== ማጣቀሻ የከሳሽ ፎቶዎች ==="))
+                plaintiffBitmaps.forEach { parts.add(RestPart.Image(it)) }
+            }
+            if (defendantBitmaps.isNotEmpty()) {
+                parts.add(RestPart.Text("=== ማጣቀሻ የተከሳሽ ፎቶዎች ==="))
+                defendantBitmaps.forEach { parts.add(RestPart.Image(it)) }
+            }
+            try {
+                streamRestWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = parts
+                ) { chunk ->
+                    accumulated.append(chunk)
+                    emit(accumulated.toString())
+                }
+            } catch (restErr: Exception) {
+                if (accumulated.isNotEmpty() || !shouldFallbackRestToFirebase(restErr)) throw restErr
+                Log.w(TAG, "Personal key REST draft stream failed (${restErr.message}); falling back to Firebase AI", restErr)
+                try {
+                    runFirebaseDraftStream()
+                } catch (fbErr: Exception) {
+                    throw combineRestAndFirebaseError(restErr, fbErr)
+                }
+            }
+        } else {
+            runFirebaseDraftStream()
         }
 
         if (accumulated.isBlank()) {
@@ -595,17 +723,7 @@ class GeminiJudicialService {
         """.trimIndent()
 
         val accumulated = StringBuilder()
-        if (trimmedKey.isNotEmpty()) {
-            streamRestWithFallback(
-                apiKey = trimmedKey,
-                modelChain = restModelChainFor(option),
-                preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                promptParts = listOf(RestPart.Text(prompt))
-            ) { chunk ->
-                accumulated.append(chunk)
-                emit(accumulated.toString())
-            }
-        } else {
+        suspend fun runFirebaseRefineStream() {
             streamFirebaseWithFallback(firebaseChainFor(option)) { model ->
                 withTimeout(CALL_TIMEOUT_MS) {
                     model.generateContentStream(prompt).collect { chunk ->
@@ -617,6 +735,30 @@ class GeminiJudicialService {
                     }
                 }
             }
+        }
+
+        if (trimmedKey.isNotEmpty()) {
+            try {
+                streamRestWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = listOf(RestPart.Text(prompt))
+                ) { chunk ->
+                    accumulated.append(chunk)
+                    emit(accumulated.toString())
+                }
+            } catch (restErr: Exception) {
+                if (accumulated.isNotEmpty() || !shouldFallbackRestToFirebase(restErr)) throw restErr
+                Log.w(TAG, "Personal key REST refine failed (${restErr.message}); falling back to Firebase AI", restErr)
+                try {
+                    runFirebaseRefineStream()
+                } catch (fbErr: Exception) {
+                    throw combineRestAndFirebaseError(restErr, fbErr)
+                }
+            }
+        } else {
+            runFirebaseRefineStream()
         }
 
         if (accumulated.isBlank()) {
@@ -670,28 +812,7 @@ class GeminiJudicialService {
         val accumulated = StringBuilder()
         val collectedSources = linkedMapOf<String, GroundingSource>()
 
-        if (trimmedKey.isNotEmpty()) {
-            streamRestWithFallback(
-                apiKey = trimmedKey,
-                modelChain = restModelChainFor(option),
-                preferPro = option == GeminiModelOption.PRO_4_ARGON,
-                promptParts = listOf(RestPart.Text(fullPrompt)),
-                enableGoogleSearch = enableGoogleSearch,
-                onGroundingSources = { sources ->
-                    sources.forEach { src ->
-                        if (src.uri.isNotBlank()) {
-                            collectedSources[src.uri] = src
-                        }
-                    }
-                }
-            ) { chunk ->
-                accumulated.append(chunk)
-                emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
-            }
-            if (collectedSources.isNotEmpty()) {
-                emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
-            }
-        } else {
+        suspend fun runFirebaseCompanionStream() {
             streamFirebaseWithFallback(firebaseChainFor(option, useGoogleSearch = enableGoogleSearch)) { model ->
                 withTimeout(CALL_TIMEOUT_MS) {
                     model.generateContentStream(fullPrompt).collect { chunk ->
@@ -715,6 +836,41 @@ class GeminiJudicialService {
                     }
                 }
             }
+        }
+
+        if (trimmedKey.isNotEmpty()) {
+            try {
+                streamRestWithFallback(
+                    apiKey = trimmedKey,
+                    modelChain = restModelChainFor(option),
+                    preferPro = option == GeminiModelOption.PRO_4_ARGON,
+                    promptParts = listOf(RestPart.Text(fullPrompt)),
+                    enableGoogleSearch = enableGoogleSearch,
+                    onGroundingSources = { sources ->
+                        sources.forEach { src ->
+                            if (src.uri.isNotBlank()) {
+                                collectedSources[src.uri] = src
+                            }
+                        }
+                    }
+                ) { chunk ->
+                    accumulated.append(chunk)
+                    emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
+                }
+                if (collectedSources.isNotEmpty()) {
+                    emit(CompanionStreamChunk(accumulated.toString(), collectedSources.values.toList()))
+                }
+            } catch (restErr: Exception) {
+                if (accumulated.isNotEmpty() || !shouldFallbackRestToFirebase(restErr)) throw restErr
+                Log.w(TAG, "Personal key REST companion failed (${restErr.message}); falling back to Firebase AI", restErr)
+                try {
+                    runFirebaseCompanionStream()
+                } catch (fbErr: Exception) {
+                    throw combineRestAndFirebaseError(restErr, fbErr)
+                }
+            }
+        } else {
+            runFirebaseCompanionStream()
         }
 
         if (accumulated.isBlank()) {
@@ -798,7 +954,7 @@ class GeminiJudicialService {
     ): String {
         val bodyJson = withContext(Dispatchers.Default) { buildRestRequestJson(promptParts) }
         val tried = LinkedHashSet<String>()
-        var lastError: Exception? = null
+        var bestError: Exception? = null
 
         val cachedForKey = if (cachedDiscoveredKey == apiKey) cachedDiscoveredModels else emptyList()
         val initialQueue = (modelChain + cachedForKey).distinct()
@@ -806,7 +962,7 @@ class GeminiJudicialService {
         suspend fun tryModels(candidates: List<String>): String? {
             for (modelName in candidates) {
                 if (!tried.add(modelName)) continue
-                var backoffMs = 1000L
+                var backoffMs = 800L
                 for (attempt in 0 until MAX_RETRY_ATTEMPTS) {
                     try {
                         return withTimeout(CALL_TIMEOUT_MS) {
@@ -814,22 +970,22 @@ class GeminiJudicialService {
                         }
                     } catch (e: CancellationException) {
                         if (e is TimeoutCancellationException) {
-                            lastError = e
+                            bestError = pickMoreInformativeError(bestError, e)
                         } else {
                             throw e
                         }
                     } catch (e: Exception) {
-                        lastError = e
+                        bestError = pickMoreInformativeError(bestError, e)
                         if (e is RestApiException) {
-                            if (e.httpCode == 400 || e.httpCode == 401 || e.httpCode == 403) {
+                            if (e.httpCode == 401 || e.httpCode == 403 || (e.httpCode == 400 && !isModelOrToolUnsupported(e))) {
                                 throw e
                             }
-                            if (e.httpCode == 404) {
-                                // Model ID unavailable on this key; switch to next model immediately
+                            if (e.httpCode == 404 || e.httpCode == 429 || e.httpCode == 400) {
+                                // Move straight to next model bucket (separate quota / availability) without sleeping
                                 break
                             }
                         }
-                        if (!isRetryableError(e)) break
+                        if (!isTransientRetryable(e)) break
                     }
                     delay(backoffMs)
                     backoffMs *= 2
@@ -840,7 +996,7 @@ class GeminiJudicialService {
 
         tryModels(initialQueue)?.let { return it }
 
-        // Dynamic fallback: query live /v1beta/models enabled on this API key if static IDs failed
+        // Dynamic fallback: query live /v1beta/models enabled on this API key
         val discovered = withContext(Dispatchers.IO) { fetchAvailableRestModels(apiKey, preferPro) }
         if (discovered.isNotEmpty()) {
             cachedDiscoveredKey = apiKey
@@ -848,7 +1004,7 @@ class GeminiJudicialService {
             tryModels(discovered)?.let { return it }
         }
 
-        throw lastError ?: IllegalStateException("Gemini REST request failed")
+        throw bestError ?: IllegalStateException("Gemini REST request failed")
     }
 
     private suspend fun streamRestWithFallback(
@@ -864,7 +1020,7 @@ class GeminiJudicialService {
             buildRestRequestJson(promptParts, enableGoogleSearch = enableGoogleSearch)
         }
         val tried = LinkedHashSet<String>()
-        var lastError: Exception? = null
+        var bestError: Exception? = null
 
         val cachedForKey = if (cachedDiscoveredKey == apiKey) cachedDiscoveredModels else emptyList()
         val initialQueue = (modelChain + cachedForKey).distinct()
@@ -872,7 +1028,7 @@ class GeminiJudicialService {
         suspend fun tryStreamModels(candidates: List<String>): Boolean {
             for (modelName in candidates) {
                 if (!tried.add(modelName)) continue
-                var backoffMs = 1000L
+                var backoffMs = 800L
                 for (attempt in 0 until MAX_RETRY_ATTEMPTS) {
                     var emittedAny = false
                     try {
@@ -888,26 +1044,25 @@ class GeminiJudicialService {
                         if (emittedAny) return true
                     } catch (e: CancellationException) {
                         if (e is TimeoutCancellationException) {
-                            lastError = e
+                            bestError = pickMoreInformativeError(bestError, e)
                         } else {
                             throw e
                         }
                     } catch (e: Exception) {
-                        lastError = e
+                        bestError = pickMoreInformativeError(bestError, e)
                         if (emittedAny) {
-                            // Do not corrupt partial stream on another model if chunks were already emitted
                             throw e
                         }
                         if (e is RestApiException) {
-                            if (e.httpCode == 400 || e.httpCode == 401 || e.httpCode == 403) {
+                            if (e.httpCode == 401 || e.httpCode == 403 || (e.httpCode == 400 && !isModelOrToolUnsupported(e))) {
                                 throw e
                             }
-                            if (e.httpCode == 404) {
-                                // Model ID unavailable on this key; move to next model without sleeping
+                            if (e.httpCode == 404 || e.httpCode == 429 || e.httpCode == 400) {
+                                // Move immediately to next candidate model
                                 break
                             }
                         }
-                        if (!isRetryableError(e)) break
+                        if (!isTransientRetryable(e)) break
                     }
                     delay(backoffMs)
                     backoffMs *= 2
@@ -926,7 +1081,7 @@ class GeminiJudicialService {
             if (tryStreamModels(discovered)) return
         }
 
-        throw lastError ?: IllegalStateException("Gemini REST stream failed")
+        throw bestError ?: IllegalStateException("Gemini REST stream failed")
     }
 
     private fun fetchAvailableRestModels(apiKey: String, preferPro: Boolean): List<String> {
@@ -956,31 +1111,46 @@ class GeminiJudicialService {
                             }
                         }
                     }
-                    if (supportsGenerate &&
-                        name.startsWith("gemini-") &&
-                        !name.contains("embedding") &&
-                        !name.contains("imagen") &&
-                        !name.contains("tts") &&
-                        !name.contains("audio") &&
-                        !name.contains("image") &&
-                        !name.contains("nano-banana") &&
-                        !name.contains("robotics") &&
-                        !name.contains("computer-use")
-                    ) {
+                    val excluded = !supportsGenerate ||
+                        !name.startsWith("gemini-") ||
+                        name.startsWith("gemini-1.") ||
+                        name.startsWith("gemini-2.0") ||
+                        name == "gemini-pro" ||
+                        name == "gemini-pro-vision" ||
+                        name.contains("embedding") ||
+                        name.contains("imagen") ||
+                        name.contains("tts") ||
+                        name.contains("audio") ||
+                        name.contains("live") ||
+                        name.contains("image") ||
+                        name.contains("nano-banana") ||
+                        name.contains("robotics") ||
+                        name.contains("computer-use") ||
+                        name.contains("customtools") ||
+                        name.contains("deep-research") ||
+                        name.contains("aqa") ||
+                        name.contains("thinking-exp")
+                    if (!excluded) {
                         candidates.add(name)
                     }
                 }
                 candidates.sortedWith(
                     compareByDescending<String> {
-                        it.contains("hydrogen") || it.contains("3.8") || it.contains("3.5") || it.contains("4-")
+                        it == "gemini-4-hydrogen" || it == "gemini-3.8-flash" ||
+                            it == "gemini-3.5-flash-lite" || it == "gemini-2.5-flash" ||
+                            it == "gemini-2.5-flash-lite"
                     }.thenByDescending {
-                        if (preferPro) it.contains("pro") || it.contains("argon") else it.contains("hydrogen") || it.contains("flash")
+                        if (preferPro) {
+                            it.contains("argon") || it.contains("pro")
+                        } else {
+                            it.contains("hydrogen") || it.contains("flash")
+                        }
+                    }.thenByDescending {
+                        !it.contains("preview") && !it.contains("exp")
                     }.thenByDescending {
                         it.contains("flash-lite") || it.contains("flash")
-                    }.thenByDescending {
-                        !it.contains("thinking") && !it.contains("exp")
                     }
-                ).distinct().take(6)
+                ).distinct().take(10)
             } finally {
                 conn.disconnect()
             }
@@ -1133,98 +1303,218 @@ class GeminiJudicialService {
         }
     }
 
-    // --- Firebase AI Logic with Cross-Model 429/503 Fallback ---
+    // --- Firebase AI Logic with Split-Timeout Cross-Model Failover ---
 
     private suspend fun <T> executeFirebaseUnaryWithFallback(
         models: List<GenerativeModel>,
         block: suspend (GenerativeModel) -> T
     ): T {
-        var lastError: Exception? = null
-        for (model in models) {
-            var backoffMs = 1000L
+        var bestError: Exception? = null
+        models.forEachIndexed { index, model ->
+            val attemptTimeoutMs = if (index == 0) PRIMARY_FIREBASE_TIMEOUT_MS else FALLBACK_FIREBASE_TIMEOUT_MS
+            var backoffMs = 600L
             for (attempt in 0 until 2) {
                 try {
-                    return block(model)
-                } catch (e: CancellationException) {
-                    if (e is TimeoutCancellationException) {
-                        lastError = e
-                    } else {
-                        throw e
+                    return withTimeout(attemptTimeoutMs) {
+                        block(model)
                     }
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "Firebase AI unary timeout on attempt $index/$attempt", e)
+                    bestError = pickMoreInformativeError(bestError, e)
+                    break
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    lastError = e
-                    if (!isRetryableError(e)) throw e
+                    Log.w(TAG, "Firebase AI unary error on model #$index: ${e.message}", e)
+                    bestError = pickMoreInformativeError(bestError, e)
+                    if (isAppCheckOrOfflineFatal(e)) throw e
+                    if (isModelOrToolUnsupported(e) || isQuotaRateLimitError(e) || isBillingOrTierError(e)) {
+                        // Move immediately to next model in chain
+                        break
+                    }
+                    if (!isTransientRetryable(e) || attempt == 1) {
+                        // If non-transient on this specific model and other models remain, try next model
+                        break
+                    }
                 }
                 delay(backoffMs)
                 backoffMs *= 2
             }
         }
-        throw lastError ?: IllegalStateException("Firebase AI failed")
+        throw bestError ?: IllegalStateException("Firebase AI failed")
     }
 
     private suspend fun streamFirebaseWithFallback(
         models: List<GenerativeModel>,
         block: suspend (GenerativeModel) -> Unit
     ) {
-        var lastError: Exception? = null
-        for (model in models) {
-            var backoffMs = 1000L
+        var bestError: Exception? = null
+        models.forEachIndexed { index, model ->
+            val attemptTimeoutMs = if (index == 0) PRIMARY_FIREBASE_TIMEOUT_MS else FALLBACK_FIREBASE_TIMEOUT_MS
+            var backoffMs = 600L
             for (attempt in 0 until 2) {
                 try {
-                    block(model)
-                    return
-                } catch (e: CancellationException) {
-                    if (e is TimeoutCancellationException) {
-                        lastError = e
-                    } else {
-                        throw e
+                    withTimeout(attemptTimeoutMs) {
+                        block(model)
                     }
+                    return
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "Firebase AI stream timeout on model #$index/$attempt", e)
+                    bestError = pickMoreInformativeError(bestError, e)
+                    break
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    lastError = e
-                    if (!isRetryableError(e)) throw e
+                    Log.w(TAG, "Firebase AI stream error on model #$index: ${e.message}", e)
+                    bestError = pickMoreInformativeError(bestError, e)
+                    if (isAppCheckOrOfflineFatal(e)) throw e
+                    if (isModelOrToolUnsupported(e) || isQuotaRateLimitError(e) || isBillingOrTierError(e)) {
+                        // Move immediately to next model in chain
+                        break
+                    }
+                    if (!isTransientRetryable(e) || attempt == 1) {
+                        // If other models remain, try next model before giving up
+                        break
+                    }
                 }
                 delay(backoffMs)
                 backoffMs *= 2
             }
         }
-        throw lastError ?: IllegalStateException("Firebase AI stream failed")
+        throw bestError ?: IllegalStateException("Firebase AI stream failed")
     }
 
-    private fun isRetryableError(e: Exception): Boolean {
-        if (e is RestApiException && (e.httpCode == 429 || e.httpCode == 503 || e.httpCode == 500)) {
+    private fun combineRestAndFirebaseError(restErr: Exception, fbErr: Exception): Exception {
+        val restMsg = restErr.message.orEmpty().take(120)
+        val fbMsg = fbErr.message.orEmpty().take(120)
+        return Exception("Firebase AI: $fbMsg | Personal Key: $restMsg", fbErr)
+    }
+
+    private fun isAppCheckOrOfflineFatal(e: Exception): Boolean {
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("app check") ||
+            msg.contains("unable to resolve host") ||
+            msg.contains("failed to connect") ||
+            msg.contains("network is unreachable")
+    }
+
+    private fun isBillingOrTierError(e: Exception): Boolean {
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("billing") ||
+            msg.contains("blaze") ||
+            msg.contains("tier") ||
+            msg.contains("plan")
+    }
+
+    private fun errorSeverityRank(e: Exception): Int {
+        val msg = (e.message ?: "").lowercase()
+        val code = (e as? RestApiException)?.httpCode
+        return when {
+            code == 401 || msg.contains("api_key_invalid") || msg.contains("api key not valid") -> 100
+            msg.contains("app check") || code == 403 || msg.contains("403") -> 90
+            isQuotaRateLimitError(e) -> 80
+            e is TimeoutCancellationException || e is RequestTimeoutException || code == 503 || code == 500 || isTransientRetryable(e) -> 70
+            isModelOrToolUnsupported(e) -> 40
+            else -> 60
+        }
+    }
+
+    private fun pickMoreInformativeError(current: Exception?, next: Exception): Exception {
+        if (current == null) return next
+        return if (errorSeverityRank(next) >= errorSeverityRank(current)) next else current
+    }
+
+    private fun isModelOrToolUnsupported(e: Exception): Boolean {
+        if (e is RestApiException && e.httpCode == 404) return true
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("404") ||
+            msg.contains("not found") ||
+            msg.contains("no longer available") ||
+            msg.contains("not supported for generatecontent") ||
+            msg.contains("is not supported") ||
+            msg.contains("thinking_level") ||
+            msg.contains("thinkinglevel") ||
+            (e is RestApiException && e.httpCode == 400 && (
+                msg.contains("tool") ||
+                    msg.contains("search") ||
+                    msg.contains("grounding") ||
+                    msg.contains("model")
+                ))
+    }
+
+    private fun isQuotaRateLimitError(e: Exception): Boolean {
+        if (e is QuotaExceededException) return true
+        if (e is RestApiException && e.httpCode == 429) return true
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("429") ||
+            msg.contains("quota") ||
+            msg.contains("resource exhausted") ||
+            msg.contains("resource_exhausted") ||
+            msg.contains("rate limit") ||
+            msg.contains("too many requests")
+    }
+
+    private fun isTransientRetryable(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is RestApiException && (e.httpCode == 429 || e.httpCode == 503 || e.httpCode == 500 || e.httpCode == 504)) {
             return true
         }
         val msg = (e.message ?: "").lowercase()
-        return msg.contains("503") ||
-            msg.contains("429") ||
+        if (e is ServerException) {
+            if ("app check" in msg || Regex("\\b(?:400|401|403)\\b").containsMatchIn(msg)) {
+                return false
+            }
+            return true
+        }
+        return isQuotaRateLimitError(e) ||
+            msg.contains("503") ||
+            msg.contains("504") ||
             msg.contains("unavailable") ||
             msg.contains("overloaded") ||
-            msg.contains("resource exhausted") ||
-            msg.contains("quota") ||
-            msg.contains("rate limit") ||
-            msg.contains("temporarily")
+            msg.contains("high demand") ||
+            msg.contains("temporarily") ||
+            msg.contains("deadline exceeded")
+    }
+
+    private fun shouldFallbackRestToFirebase(e: Exception): Boolean {
+        val code = (e as? RestApiException)?.httpCode
+        val msg = (e.message ?: "").lowercase()
+        if (code == 401 || msg.contains("api_key_invalid") || msg.contains("api key not valid")) {
+            return false
+        }
+        return code == 429 ||
+            code == 404 ||
+            code == 403 ||
+            code == 503 ||
+            code == 500 ||
+            e is TimeoutCancellationException ||
+            isQuotaRateLimitError(e) ||
+            isModelOrToolUnsupported(e) ||
+            isTransientRetryable(e)
     }
 
     fun toAmharicError(e: Throwable, hasUserKey: Boolean = false): String {
-        val raw = (e.message ?: e.localizedMessage ?: "").lowercase()
+        val rawFull = e.message ?: e.localizedMessage ?: ""
+        val raw = rawFull.lowercase()
+        val detailTag = rawFull.trim().take(130).takeIf { it.isNotBlank() }?.let { "\n[ዝርዝር፦ $it]" }.orEmpty()
         return when {
-            e is TimeoutCancellationException ->
-                "የAI ትንተናው ከ90 ሰከንድ በላይ ስለወሰደ ጊዜው አልፏል። እባክዎ የፎቶዎቹን ብዛት በመቀነስ ወይም እንደገና ይሞክሩ።"
+            e is TimeoutCancellationException || e is RequestTimeoutException ->
+                "የAI ምላሽ ጊዜው አልፏል። እባክዎ ኢንተርኔትዎን አረጋግጠው እንደገና ይሞክሩ።$detailTag"
             raw.contains("401") || raw.contains("api key not valid") || raw.contains("api_key_invalid") ->
-                "ያስገቡት Gemini API Key ትክክል አይደለም። እባክዎ ከGoogle AI Studio ትክክለኛውን ቁልፍ Copy አድርገው Paste ያድርጉ።"
-            raw.contains("403") || raw.contains("app check") ->
-                "የደህንነት ማረጋገጫ (HTTP 403) ስህተት ተፈጥሯል። እባክዎ የራስዎን Gemini API Key ከላይ ባለው ሳጥን ውስጥ ያስገቡ።"
+                "ያስገቡት Gemini API Key ትክክል አይደለም። ከGoogle AI Studio ትክክለኛውን ቁልፍ Paste ያድርጉ ወይም ቁልፉን አጽድተው ነጻውን Firebase AI ይጠቀሙ።"
+            raw.contains("app check") || (raw.contains("403") && !raw.contains("personal key")) ->
+                "የFirebase AI / App Check (HTTP 403) ማረጋገጫ ስህተት ተፈጥሯል። እባክዎ ኢንተርኔትዎን አረጋግጠው እንደገና ይሞክሩ ወይም ከላይ የግል Gemini API Key ያስገቡ።$detailTag"
             raw.contains("404") || raw.contains("no longer available") || raw.contains("not found") ->
-                "የተመረጠው የGemini ሞዴል ለዚህ መለያ አልተገኘም (HTTP 404)። እባክዎ ከላይ ቅንብር ውስጥ 'ፈጣን ሞዴል (Gemini 3.8 Flash)' የሚለውን ይምረጡ ወይም እንደገና ይሞክሩ።"
-            raw.contains("429") || raw.contains("quota") || raw.contains("resource exhausted") || raw.contains("rate limit") ->
+                "የተመረጠው የGemini ሞዴል ለዚህ መለያ አልተገኘም (HTTP 404)። እባክዎ የግል API Key ካለዎት አጽድተው Firebase AI ይሞክሩ ወይም በቅንብር 'Gemini 4 Hydrogen' / 'Gemini 3.8 Flash' ይምረጡ።$detailTag"
+            isQuotaRateLimitError(e as? Exception ?: Exception(rawFull)) ->
                 if (hasUserKey) {
-                    "ያስገቡት API Key የጥያቄ ገደብ (HTTP 429) ደርሷል። እባክዎ ትንሽ ቆይተው ይሞክሩ ወይም Flash ሞዴልን ይምረጡ።"
+                    "ያስገቡት API Key የጥያቄ ገደብ (HTTP 429) ደርሷል እና Firebase AI Fallback አልተሳካም። ነጻውን Firebase AI ለመጠቀም ከላይ API Key 'አጽዳ' ይጫኑ ወይም ጥቂት ሰከንዶች ይቆዩ።$detailTag"
                 } else {
-                    "የጋራው ነጻ የAI ገደብ (HTTP 429) ሞልቷል። ወዲያውኑ እንዲሰራልዎ ከላይ ባለው 'Gemini API Key' ሳጥን ውስጥ የራስዎን API Key Copy-Paste አድርገው ያስገቡ!"
+                    "የAI አገልግሎት የጥያቄ ገደብ (HTTP 429) ደርሷል። እባክዎ ጥቂት ሰከንዶች ቆይተው ይሞክሩ ወይም ከላይ የራስዎን API Key ያስገቡ።$detailTag"
                 }
-            raw.contains("503") || raw.contains("overloaded") || raw.contains("unavailable") ->
-                "የGemini አገልግሎት በጊዜያዊነት ተጨናንቋል (503)። እባክዎ ጥቂት ሰከንዶች ቆይተው እንደገና ይሞክሩ።"
-            raw.contains("network") || raw.contains("unable to resolve host") || raw.contains("offline") ->
+            raw.contains("503") || raw.contains("overloaded") || raw.contains("high demand") || raw.contains("unavailable") ->
+                "የGemini አገልግሎት በጊዜያዊነት ተጨናንቋል (503)። እባክዎ ጥቂት ሰከንዶች ቆይተው እንደገና ይሞክሩ።$detailTag"
+            raw.contains("network") || raw.contains("unable to resolve host") || raw.contains("offline") || raw.contains("failed to connect") ->
                 "የኢንተርኔት ግንኙነት የለም። መረጃዎ በአካባቢው (Offline) ተቀምጧል፤ ግንኙነት ሲመለስ ይመሳሰላል።"
             else -> "ስህተት ተፈጥሯል፦ ${e.localizedMessage ?: "ያልታወቀ ችግር"}"
         }

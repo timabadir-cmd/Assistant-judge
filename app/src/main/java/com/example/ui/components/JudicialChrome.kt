@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Clear
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Gavel
@@ -38,8 +40,10 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
@@ -82,6 +86,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.SavedGoogleAccount
 import com.example.model.GeminiModelOption
 import com.example.model.MainMenu
 import com.example.ui.theme.CrimsonCoral
@@ -103,7 +108,7 @@ import com.example.ui.theme.WarmAmberContainer
 
 private fun maskApiKey(key: String): String {
     val t = key.trim()
-    if (t.isEmpty()) return "ያልገባ (ነጻ የጋራ AI)"
+    if (t.isEmpty()) return "ነጻ Firebase AI Logic (ንቁ)"
     if (t.length <= 8) return "••••${t.takeLast(2)}"
     return "${t.take(4)}••••••••${t.takeLast(4)}"
 }
@@ -117,11 +122,15 @@ fun ScrollableTopJudicialHeader(
     isTestingConnection: Boolean,
     isOnline: Boolean,
     pendingSyncCount: Int,
+    lastSyncError: String?,
     isSyncing: Boolean,
     learnedCount: Int,
     hasNotificationPermission: Boolean,
     biometricLockEnabled: Boolean,
     isArchivesUnlocked: Boolean,
+    currentUserEmail: String,
+    currentUserName: String,
+    knownAccounts: List<SavedGoogleAccount>,
     onSelectMenu: (MainMenu) -> Unit,
     onSaveAndTestApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
@@ -129,15 +138,21 @@ fun ScrollableTopJudicialHeader(
     onOpenSettings: () -> Unit,
     onSyncNow: () -> Unit,
     onLockArchives: () -> Unit,
+    onSwitchAccount: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var hasUserToggledApiBar by remember { mutableStateOf(false) }
     var apiBarExpanded by remember {
-        mutableStateOf(userApiKey.isBlank() || lastConnectionStatus.contains("429") || lastConnectionStatus.contains("ስህተት"))
+        mutableStateOf(
+            lastConnectionStatus.contains("429") ||
+                lastConnectionStatus.contains("404") ||
+                lastConnectionStatus.contains("ስህተት")
+        )
     }
     var draftApiKey by remember(userApiKey) { mutableStateOf(userApiKey) }
     var showKeyPlain by remember { mutableStateOf(false) }
+    var showAccountDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(userApiKey, lastConnectionStatus) {
         val hasError = lastConnectionStatus.contains("429") ||
@@ -242,14 +257,14 @@ fun ScrollableTopJudicialHeader(
                                 }
                             }
                             IconButton(
-                                onClick = onSignOut,
+                                onClick = { showAccountDialog = true },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .testTag("sign_out_button")
                             ) {
                                 Icon(
-                                    Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = "ውጣ",
+                                    Icons.Rounded.ManageAccounts,
+                                    contentDescription = "Google መለያ ቀይር ወይም ውጣ",
                                     tint = MutedSlate
                                 )
                             }
@@ -267,6 +282,30 @@ fun ScrollableTopJudicialHeader(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // Current Google Account & Switcher Pill
+                    val accountLabel = currentUserEmail.ifBlank { currentUserName }.ifBlank { "Google መለያ" }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(ImperialGoldSoft)
+                            .border(1.dp, ImperialGold.copy(alpha = 0.45f), RoundedCornerShape(50))
+                            .clickable { showAccountDialog = true }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("google_account_pill"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Rounded.AccountCircle, contentDescription = null, tint = ImperialGold, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = accountLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = IvoryParchment,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Icon(Icons.Rounded.ExpandMore, contentDescription = "መለያ ቀይር", tint = ImperialGold, modifier = Modifier.size(16.dp))
+                    }
+
                     // Sync Status Indicator Pill
                     val (syncBg, syncTint, syncIcon, syncText) = when {
                         isSyncing -> Quad(
@@ -274,6 +313,13 @@ fun ScrollableTopJudicialHeader(
                             RoyalSapphire,
                             Icons.Rounded.CloudSync,
                             "በማመሳሰል ላይ..."
+                        )
+                        !lastSyncError.isNullOrBlank() -> Quad(
+                            WarmAmberContainer,
+                            CrimsonCoral,
+                            Icons.Rounded.ErrorOutline,
+                            if (pendingSyncCount > 0) "የSync ስህተት ($pendingSyncCount በመጠባበቅ)"
+                            else "የSync ስህተት — ለመሞከር ይጫኑ"
                         )
                         !isOnline -> Quad(
                             WarmAmberContainer,
@@ -449,7 +495,7 @@ fun ScrollableTopJudicialHeader(
                     }
 
                     Text(
-                        text = "HTTP 429 ገደብ ካጋጠመዎት ከGoogle AI Studio የራስዎን API Key Copy አድርገው እዚህ Paste ያድርጉና 'አስቀምጥ እና ሞክር' ይጫኑ።",
+                        text = "Firebase AI Logic (App Check) ያለ API Key በነጻ ይሰራል። የግል Key ከ429 ገደብ ካጋጠመዎት 'API Key አጽዳ' በመጫን ወደ ነጻው Firebase AI መመለስ ወይም አዲስ Key ማስገባት ይችላሉ።",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedSlate
                     )
@@ -568,6 +614,34 @@ fun ScrollableTopJudicialHeader(
             }
         }
 
+        if (!lastSyncError.isNullOrBlank()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, CrimsonCoral.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = WarmAmberContainer)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "የFirestore Sync ማስታወሻ፦ $lastSyncError",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CrimsonCoral,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onSyncNow) {
+                        Text("አሁን ሞክር", color = ImperialGold, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Scrollable Upper 2-Menu Bar (Strictly 2 Main Menus)
         TwoMenuNavigationStrip(
             activeMenu = activeMenu,
@@ -576,6 +650,160 @@ fun ScrollableTopJudicialHeader(
             testTagPrefix = "top"
         )
     }
+
+    if (showAccountDialog) {
+        AccountSwitcherDialog(
+            currentUserEmail = currentUserEmail,
+            currentUserName = currentUserName,
+            knownAccounts = knownAccounts,
+            onSwitchAccount = {
+                showAccountDialog = false
+                onSwitchAccount()
+            },
+            onSignOut = {
+                showAccountDialog = false
+                onSignOut()
+            },
+            onDismiss = { showAccountDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun AccountSwitcherDialog(
+    currentUserEmail: String,
+    currentUserName: String,
+    knownAccounts: List<SavedGoogleAccount>,
+    onSwitchAccount: () -> Unit,
+    onSignOut: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = JudicialNavyCard,
+        titleContentColor = ImperialGold,
+        textContentColor = IvoryParchment,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.ManageAccounts, contentDescription = null, tint = ImperialGold)
+                Text("የGoogle መለያዎች አስተዳደር", style = MaterialTheme.typography.titleMedium)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = JudicialNavyDeep),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.AccountCircle, contentDescription = null, tint = EmeraldTeal, modifier = Modifier.size(32.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("አሁን የገቡበት መለያ", style = MaterialTheme.typography.labelSmall, color = EmeraldTeal)
+                            if (currentUserName.isNotBlank()) {
+                                Text(currentUserName, style = MaterialTheme.typography.titleSmall, color = IvoryParchment)
+                            }
+                            Text(
+                                currentUserEmail.ifBlank { "Google Account" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedSlate
+                            )
+                        }
+                    }
+                }
+
+                if (knownAccounts.isNotEmpty()) {
+                    Text(
+                        text = "ቀደም ሲል የተጠቀሙባቸው መለያዎች (${knownAccounts.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ImperialGold
+                    )
+                    knownAccounts.forEach { acc ->
+                        val isCurrent = acc.email.equals(currentUserEmail, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isCurrent) ImperialGoldSoft else JudicialNavyDeep)
+                                .border(
+                                    1.dp,
+                                    if (isCurrent) ImperialGold else JudicialBorder,
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .clickable { onSwitchAccount() }
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = acc.displayName.ifBlank { acc.email },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = IvoryParchment,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (acc.email.isNotBlank()) {
+                                    Text(acc.email, style = MaterialTheme.typography.labelSmall, color = MutedSlate)
+                                }
+                            }
+                            Text(
+                                text = if (isCurrent) "ንቁ" else "ቀይር",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isCurrent) EmeraldTeal else ImperialGold,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = onSwitchAccount,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("switch_google_account_button"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ImperialGold,
+                        contentColor = ObsidianMidnight
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("ሌላ Google መለያ ቀይር / ጨምር", fontWeight = FontWeight.Bold)
+                }
+
+                OutlinedButton(
+                    onClick = onSignOut,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("confirm_sign_out_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = CrimsonCoral, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("ከመለያው ውጣ (Sign Out)", color = CrimsonCoral, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("ዝጋ", color = ImperialGold, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable

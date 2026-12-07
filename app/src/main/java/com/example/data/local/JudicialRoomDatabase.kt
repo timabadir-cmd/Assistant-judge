@@ -170,6 +170,14 @@ interface JudicialDao {
     @Query("SELECT * FROM companion_messages WHERE userId = :uid AND syncStatus != 'SYNCED'")
     suspend fun getPendingCompanionMessages(uid: String): List<LocalCompanionChatEntity>
 
+    @Query(
+        "SELECT " +
+            "(SELECT COUNT(*) FROM judicial_cases WHERE userId = :uid AND syncStatus != 'SYNCED') + " +
+            "(SELECT COUNT(*) FROM refinement_messages WHERE userId = :uid AND syncStatus != 'SYNCED') + " +
+            "(SELECT COUNT(*) FROM companion_messages WHERE userId = :uid AND syncStatus != 'SYNCED')"
+    )
+    fun observePendingTotalCount(uid: String): Flow<Int>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCompanionMessage(entity: LocalCompanionChatEntity)
 
@@ -207,6 +215,12 @@ abstract class JudicialDatabase : RoomDatabase() {
     }
 }
 
+data class SavedGoogleAccount(
+    val uid: String,
+    val email: String,
+    val displayName: String
+)
+
 private val Context.judicialDataStore by preferencesDataStore(name = "nuh_judicial_prefs")
 
 class JudicialPreferences(private val context: Context) {
@@ -216,6 +230,7 @@ class JudicialPreferences(private val context: Context) {
         val BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
         val LAST_SYNC_MILLIS = longPreferencesKey("last_sync_millis")
         val LAST_CONNECTION_STATUS = stringPreferencesKey("last_connection_status")
+        val KNOWN_GOOGLE_ACCOUNTS = stringPreferencesKey("known_google_accounts_json")
     }
 
     val selectedModel: Flow<GeminiModelOption> = context.judicialDataStore.data.map { prefs ->
@@ -238,6 +253,10 @@ class JudicialPreferences(private val context: Context) {
         prefs[Keys.LAST_CONNECTION_STATUS] ?: "አልተሞከረም"
     }
 
+    val knownGoogleAccounts: Flow<List<SavedGoogleAccount>> = context.judicialDataStore.data.map { prefs ->
+        parseKnownAccounts(prefs[Keys.KNOWN_GOOGLE_ACCOUNTS].orEmpty())
+    }
+
     suspend fun setSelectedModel(option: GeminiModelOption) {
         context.judicialDataStore.edit { it[Keys.SELECTED_MODEL] = option.modelId }
     }
@@ -256,5 +275,51 @@ class JudicialPreferences(private val context: Context) {
 
     suspend fun setLastConnectionStatus(status: String) {
         context.judicialDataStore.edit { it[Keys.LAST_CONNECTION_STATUS] = status }
+    }
+
+    suspend fun recordSignedInAccount(uid: String, email: String?, displayName: String?) {
+        if (uid.isBlank()) return
+        val safeEmail = email?.trim().orEmpty().ifBlank { "Google Account ($uid)" }
+        val safeName = displayName?.trim().orEmpty().ifBlank { safeEmail.substringBefore('@') }
+        context.judicialDataStore.edit { prefs ->
+            val current = parseKnownAccounts(prefs[Keys.KNOWN_GOOGLE_ACCOUNTS].orEmpty())
+                .filterNot { it.uid == uid || (email != null && it.email.equals(safeEmail, ignoreCase = true)) }
+            val updated = listOf(SavedGoogleAccount(uid = uid, email = safeEmail, displayName = safeName)) + current
+            prefs[Keys.KNOWN_GOOGLE_ACCOUNTS] = serializeKnownAccounts(updated.take(6))
+        }
+    }
+
+    private fun parseKnownAccounts(raw: String): List<SavedGoogleAccount> {
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val uid = obj.optString("uid").trim()
+                    val email = obj.optString("email").trim()
+                    val name = obj.optString("displayName").trim()
+                    if (uid.isNotBlank() && email.isNotBlank()) {
+                        add(SavedGoogleAccount(uid = uid, email = email, displayName = name.ifBlank { email }))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun serializeKnownAccounts(accounts: List<SavedGoogleAccount>): String {
+        val arr = org.json.JSONArray()
+        accounts.forEach { acc ->
+            arr.put(
+                org.json.JSONObject().apply {
+                    put("uid", acc.uid)
+                    put("email", acc.email)
+                    put("displayName", acc.displayName)
+                }
+            )
+        }
+        return arr.toString()
     }
 }

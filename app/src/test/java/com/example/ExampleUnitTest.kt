@@ -89,4 +89,15 @@ class ExampleUnitTest {
         assertTrue(parsed.defendantSummary.contains("መቃወሚያ"))
         assertTrue(parsed.proposedIssues.contains("1."))
     }
+
+    @Test
+    fun `error mapper surfaces diagnostic detail for 429 and app check errors`() {
+        val service = GeminiJudicialService()
+        val quotaMsg = service.toAmharicError(IllegalStateException("HTTP 429 RESOURCE_EXHAUSTED"), hasUserKey = true)
+        assertTrue(quotaMsg.contains("429"))
+        assertTrue(quotaMsg.contains("RESOURCE_EXHAUSTED"))
+
+        val appCheckMsg = service.toAmharicError(IllegalStateException("App Check attestation failed"), hasUserKey = false)
+        assertTrue(appCheckMsg.contains("App Check"))
+    }
 }

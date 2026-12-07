@@ -107,15 +107,18 @@ private fun AuthGatedNavigation(activity: FragmentActivity) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val prefs = remember(context) { JudicialPreferences(context.applicationContext) }
+    val knownAccounts by prefs.knownGoogleAccounts.collectAsStateWithLifecycle(initialValue = emptyList())
     val auth = remember { Firebase.auth }
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    var skipAutoSignIn by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        if (auth.currentUser == null) {
+    LaunchedEffect(skipAutoSignIn) {
+        if (auth.currentUser == null && !skipAutoSignIn) {
             attemptAutoSignIn(
                 context = context,
                 credentialManager = credentialManager,
-                onAuthSuccess = {},
+                onAuthSuccess = { skipAutoSignIn = false },
                 onUnauthenticated = {},
                 scope = scope
             )
@@ -124,14 +127,31 @@ private fun AuthGatedNavigation(activity: FragmentActivity) {
 
     val user = currentUser
     if (user == null) {
-        AuthScreen(onAuthSuccess = {})
+        AuthScreen(
+            knownAccounts = knownAccounts,
+            onAuthSuccess = { skipAutoSignIn = false }
+        )
     } else {
         val uid = user.uid
+        val email = user.email.orEmpty()
+        val displayName = user.displayName.orEmpty()
+
+        LaunchedEffect(uid, email, displayName) {
+            prefs.recordSignedInAccount(uid = uid, email = email, displayName = displayName)
+        }
+
         key(uid) {
             AuthenticatedJudicialShell(
                 activity = activity,
                 currentUserId = uid,
+                currentUserEmail = email,
+                currentUserName = displayName,
+                onSwitchAccount = {
+                    skipAutoSignIn = true
+                    signOut(credentialManager = credentialManager, scope = scope)
+                },
                 onSignOut = {
+                    skipAutoSignIn = true
                     signOut(credentialManager = credentialManager, scope = scope)
                 }
             )
@@ -143,6 +163,9 @@ private fun AuthGatedNavigation(activity: FragmentActivity) {
 private fun AuthenticatedJudicialShell(
     activity: FragmentActivity,
     currentUserId: String,
+    currentUserEmail: String,
+    currentUserName: String,
+    onSwitchAccount: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val viewModel: JudicialViewModel = viewModel(
@@ -186,7 +209,9 @@ private fun AuthenticatedJudicialShell(
     val biometricEnabled by viewModel.biometricLockEnabled.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsStateWithLifecycle()
+    val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncingNow.collectAsStateWithLifecycle()
+    val knownAccounts by viewModel.knownAccounts.collectAsStateWithLifecycle()
     val learnedCount by viewModel.learnedStyleCount.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsModal.collectAsStateWithLifecycle()
     val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
@@ -310,11 +335,15 @@ private fun AuthenticatedJudicialShell(
                     isTestingConnection = isTestingConnection,
                     isOnline = isOnline,
                     pendingSyncCount = pendingSyncCount,
+                    lastSyncError = lastSyncError,
                     isSyncing = isSyncing,
                     learnedCount = learnedCount,
                     hasNotificationPermission = hasNotificationPermission,
                     biometricLockEnabled = biometricEnabled,
                     isArchivesUnlocked = isArchivesUnlocked,
+                    currentUserEmail = currentUserEmail,
+                    currentUserName = currentUserName,
+                    knownAccounts = knownAccounts,
                     onSelectMenu = ::selectMenuWithArchivesBiometric,
                     onSaveAndTestApiKey = viewModel::saveAndTestApiKey,
                     onClearApiKey = viewModel::clearUserApiKey,
@@ -332,6 +361,7 @@ private fun AuthenticatedJudicialShell(
                             snackbarHostState.showSnackbar("የማህደር (Archives) ሜኑ በባዮሜትሪክ ተቆልፏል።")
                         }
                     },
+                    onSwitchAccount = onSwitchAccount,
                     onSignOut = onSignOut
                 )
 

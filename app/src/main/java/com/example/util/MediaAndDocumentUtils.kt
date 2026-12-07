@@ -1,5 +1,6 @@
 package com.example.util
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -20,6 +21,9 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.core.content.FileProvider
 import androidx.core.content.res.ResourcesCompat
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withRotation
+import androidx.core.graphics.withTranslation
 import com.example.R
 import com.example.model.JudicialCase
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +46,7 @@ object MediaAndDocumentUtils {
     private const val MAX_IMAGE_DIM = 1280
     private const val JPEG_QUALITY = 80
 
+    @SuppressLint("ExifInterface")
     suspend fun compressUriToOptimizedBitmap(context: Context, uri: Uri): Bitmap? =
         withContext(Dispatchers.IO) {
             try {
@@ -402,7 +407,7 @@ object MediaAndDocumentUtils {
                             val targetW = 1100
                             val targetH = ((page.height.toFloat() / page.width.toFloat()) * targetW)
                                 .toInt().coerceAtLeast(600)
-                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                            val bmp = createBitmap(targetW, targetH)
                             val canvas = Canvas(bmp)
                             canvas.drawColor(Color.WHITE)
                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -488,15 +493,14 @@ object MediaAndDocumentUtils {
             }
 
             fun drawWatermarkAndFooter(canvas: Canvas, pageNum: Int, totalPages: Int) {
-                canvas.save()
-                canvas.rotate(-34f, pageWidth / 2f, pageHeight / 2f)
-                canvas.drawText(
-                    "የሐረሪ ክልል ከፍተኛ ፍርድ ቤት - ኦፊሴላዊ ቅጂ",
-                    pageWidth / 2f,
-                    pageHeight / 2f,
-                    watermarkPaint
-                )
-                canvas.restore()
+                canvas.withRotation(-34f, pageWidth / 2f, pageHeight / 2f) {
+                    drawText(
+                        "የሐረሪ ክልል ከፍተኛ ፍርድ ቤት - ኦፊሴላዊ ቅጂ",
+                        pageWidth / 2f,
+                        pageHeight / 2f,
+                        watermarkPaint
+                    )
+                }
 
                 canvas.drawLine(marginH, footerTop - 8f, pageWidth - marginH, footerTop - 8f, boxStrokePaint)
                 canvas.drawText(
@@ -582,10 +586,9 @@ object MediaAndDocumentUtils {
                         .obtain(metaText, 0, metaText.length, metaPaint, contentWidth - 20)
                         .setLineSpacing(3f, 1.1f)
                         .build()
-                    canvas.save()
-                    canvas.translate(marginH + 10f, 96f)
-                    metaLayout.draw(canvas)
-                    canvas.restore()
+                    canvas.withTranslation(marginH + 10f, 96f) {
+                        metaLayout.draw(this)
+                    }
                 }
 
                 // Draw paginated body lines
@@ -593,11 +596,10 @@ object MediaAndDocumentUtils {
                 if (endLine > startLine) {
                     val startY = fullLayout.getLineTop(startLine)
                     val endY = fullLayout.getLineBottom(endLine - 1)
-                    canvas.save()
-                    canvas.translate(marginH, bodyTop - startY)
-                    canvas.clipRect(0, startY, contentWidth, endY)
-                    fullLayout.draw(canvas)
-                    canvas.restore()
+                    canvas.withTranslation(marginH, bodyTop - startY) {
+                        clipRect(0, startY, contentWidth, endY)
+                        fullLayout.draw(this)
+                    }
                 }
 
                 drawWatermarkAndFooter(canvas, idx + 1, totalPages)

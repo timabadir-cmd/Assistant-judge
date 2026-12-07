@@ -124,7 +124,8 @@ class LiveJudicialVoiceManager {
                 val systemContent = content("system") { text(systemPromptText) }
                 val liveModels = listOf(
                     "gemini-3.1-flash-live-preview",
-                    "gemini-live-2.5-flash-native-audio"
+                    "gemini-live-2.5-flash-native-audio",
+                    "gemini-2.5-flash-native-audio-preview-12-2025"
                 )
 
                 var connectedSession: LiveSession? = null

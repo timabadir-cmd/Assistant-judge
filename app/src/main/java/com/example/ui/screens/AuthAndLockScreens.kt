@@ -3,9 +3,11 @@ package com.example.ui.screens
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,15 +15,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,10 +54,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.data.firebase.onChooseFromAllGoogleAccountsClicked
 import com.example.data.firebase.onGoogleSignInClicked
+import com.example.data.local.SavedGoogleAccount
 import com.example.ui.theme.CrimsonCoral
 import com.example.ui.theme.EmeraldTeal
 import com.example.ui.theme.ImperialGold
@@ -178,6 +187,7 @@ fun BiometricLockScreen(
 
 @Composable
 fun AuthScreen(
+    knownAccounts: List<SavedGoogleAccount> = emptyList(),
     onAuthSuccess: () -> Unit
 ) {
     val context = LocalContext.current
@@ -185,6 +195,49 @@ fun AuthScreen(
     val credentialManager = remember(context) { CredentialManager.create(context) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun launchPrimaryGoogleSignIn(clearFirst: Boolean) {
+        errorMessage = null
+        isLoading = true
+        onGoogleSignInClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {
+                isLoading = false
+                onAuthSuccess()
+            },
+            onAuthError = { msg ->
+                isLoading = false
+                errorMessage = msg
+            },
+            scope = scope,
+            onAuthCancelled = {
+                isLoading = false
+            },
+            clearPreviousCredentialFirst = clearFirst
+        )
+    }
+
+    fun launchAllAccountsChooser() {
+        errorMessage = null
+        isLoading = true
+        onChooseFromAllGoogleAccountsClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {
+                isLoading = false
+                onAuthSuccess()
+            },
+            onAuthError = { msg ->
+                isLoading = false
+                errorMessage = msg
+            },
+            scope = scope,
+            onAuthCancelled = {
+                isLoading = false
+            }
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -250,7 +303,7 @@ fun AuthScreen(
 
                 Column(
                     modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     FeatureHighlightRow(
@@ -264,6 +317,67 @@ fun AuthScreen(
                         text = "የከሳሽና የተከሳሽ ፎቶዎችን በGemini Vision ማንበብ፣ ጭብጥ መያዝና ከማህደር መማር"
                     )
 
+                    if (knownAccounts.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(JudicialNavyDeep)
+                                .border(1.dp, EmeraldTeal.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "በዚህ ስልክ ላይ የገቡ የGoogle መለያዎች (${knownAccounts.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldTeal,
+                                fontWeight = FontWeight.Bold
+                            )
+                            knownAccounts.forEach { acc ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(JudicialNavyCard)
+                                        .border(1.dp, JudicialBorder, RoundedCornerShape(10.dp))
+                                        .clickable(enabled = !isLoading) { launchAllAccountsChooser() }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.AccountCircle,
+                                        contentDescription = null,
+                                        tint = ImperialGold,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = acc.displayName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = IvoryParchment,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = acc.email,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MutedSlate,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = "ይግቡ",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = EmeraldTeal,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (!errorMessage.isNullOrBlank()) {
                         Text(
                             text = errorMessage!!,
@@ -273,29 +387,10 @@ fun AuthScreen(
                         )
                     }
 
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(2.dp))
 
                     Button(
-                        onClick = {
-                            errorMessage = null
-                            isLoading = true
-                            onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isLoading = false
-                                    onAuthSuccess()
-                                },
-                                onAuthError = { msg ->
-                                    isLoading = false
-                                    errorMessage = msg
-                                },
-                                scope = scope,
-                                onAuthCancelled = {
-                                    isLoading = false
-                                }
-                            )
-                        },
+                        onClick = { launchPrimaryGoogleSignIn(clearFirst = false) },
                         enabled = !isLoading,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -320,8 +415,42 @@ fun AuthScreen(
                         }
                     }
 
+                    OutlinedButton(
+                        onClick = { launchAllAccountsChooser() },
+                        enabled = !isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("google_multi_account_button")
+                    ) {
+                        Icon(Icons.Rounded.Group, contentDescription = null, tint = EmeraldTeal, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "ከብዙ Google መለያዎች ይምረጡ (Choose Any Account)",
+                            color = EmeraldTeal,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { launchPrimaryGoogleSignIn(clearFirst = true) },
+                        enabled = !isLoading,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_add_account_button")
+                    ) {
+                        Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = ImperialGold, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "ሌላ / አዲስ Google መለያ ያክሉ (Use Another Account)",
+                            color = ImperialGold,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
                     Text(
-                        text = "መረጃዎች በመጀመሪያ በመሳሪያዎ (Offline-First) ተቀምጠው ኢንተርኔት ሲኖር ወደ ደህንነቱ የተጠበቀው Cloud ይመሳሰላሉ።",
+                        text = "እያንዳንዱ Google መለያ የራሱ የተለየ መዝገብ፣ ማህደር እና የCloud Sync አለው።",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedSlate,
                         textAlign = TextAlign.Center

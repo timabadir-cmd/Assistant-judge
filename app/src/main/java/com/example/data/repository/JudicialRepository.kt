@@ -102,6 +102,9 @@ class JudicialRepository(
     fun observeLocalCompanionChats(uid: String): Flow<List<ChatMessageItem>> =
         dao.observeCompanionMessages(uid).map { list -> list.map { it.toDomain() } }
 
+    fun observeTotalPendingSyncCount(uid: String): Flow<Int> =
+        dao.observePendingTotalCount(uid)
+
     // Remote Firestore snapshot observer (syncs remote updates into Room)
     fun observeAndMergeRemoteCases(uid: String): Flow<Result<Unit>> = flow {
         val currentUid = requireUserId()
@@ -404,6 +407,11 @@ class JudicialRepository(
         return try {
             val currentUid = requireUserId()
             check(currentUid == entity.userId) { "User mismatch" }
+            val safeText = entity.messageText.trim().take(30000)
+            if (safeText.isEmpty()) {
+                dao.upsertRefinement(entity.copy(syncStatus = SyncStatus.SYNCED.name))
+                return Result.success(Unit)
+            }
             val parentRef = db.collection("users").document(entity.userId).collection("cases").document(entity.caseId)
             if (!parentRef.get().await().exists()) {
                 return Result.failure(IllegalStateException("Parent case not yet synced to Firestore"))
@@ -413,7 +421,7 @@ class JudicialRepository(
             val payload = mapOf(
                 "userId" to currentUid,
                 "role" to entity.role,
-                "messageText" to entity.messageText,
+                "messageText" to safeText,
                 "createdAt" to FieldValue.serverTimestamp()
             )
             msgRef.set(payload).await()
@@ -432,14 +440,19 @@ class JudicialRepository(
         return try {
             val currentUid = requireUserId()
             check(currentUid == entity.userId) { "User mismatch" }
+            val safeText = entity.messageText.trim().take(30000)
+            if (safeText.isEmpty()) {
+                dao.upsertCompanionMessage(entity.copy(syncStatus = SyncStatus.SYNCED.name))
+                return Result.success(Unit)
+            }
             val msgRef = db.collection("users").document(entity.userId)
                 .collection("companionChats").document(entity.id)
             docPath = msgRef.path
             val raw = mutableMapOf<String, Any?>(
                 "userId" to currentUid,
                 "role" to entity.role,
-                "messageText" to entity.messageText,
-                "referencedCaseId" to entity.referencedCaseId?.takeIf { it.isNotBlank() },
+                "messageText" to safeText,
+                "referencedCaseId" to entity.referencedCaseId?.takeIf { it.isNotBlank() }?.take(128),
                 "createdAt" to FieldValue.serverTimestamp()
             )
             @Suppress("UNCHECKED_CAST")
